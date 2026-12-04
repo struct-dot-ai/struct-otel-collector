@@ -49,6 +49,7 @@ from harness import (
 EXPECTED_PRESETS = [
     "clickhouse",
     "docker",
+    "gcp-pubsub-logs",
     "hosts",
     "kafka",
     "kubernetes-cluster",
@@ -128,7 +129,9 @@ def test_base_exporter_fits_the_ingest_contract() -> None:
     retry = exporter["retry_on_failure"]
     # Sent again until taken: the queue's size alone decides how long an outage is survived.
     assert retry["enabled"] is True and retry["max_elapsed_time"] in (0, "0s"), retry
-    assert config["service"]["extensions"] == ["health_check", "file_storage/struct"]
+    assert config["service"]["extensions"] == [
+        "health_check", "file_storage/struct", "google_cloud_logentry_encoding/struct"
+    ]
     assert SHARED_PROCESSORS <= set(config["processors"])
 
 
@@ -222,6 +225,9 @@ def test_every_setting_is_documented_in_its_files_header() -> None:
         referenced = referenced_settings(text)
         # Read by the `env` resource detector, not referenced in the YAML.
         documented.pop("OTEL_RESOURCE_ATTRIBUTES", None)
+        # Read by Google Cloud Application Default Credentials, not referenced in the YAML.
+        if label == "presets/gcp-pubsub-logs.yaml":
+            documented.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
         assert set(documented) == set(referenced), (
             f"{label}: header and YAML disagree: only in header {sorted(set(documented) - set(referenced))}, "
             f"only in YAML {sorted(set(referenced) - set(documented))}"
@@ -363,6 +369,22 @@ def test_the_clickhouse_preset_keeps_a_chosen_set_of_what_a_server_exposes() -> 
     assert clickhouse_kept(".+") == set(names)
 
 
+def test_the_gcp_pubsub_logs_preset_uses_the_logentry_encoder_and_validates_subscription() -> None:
+    """The preset decodes Cloud Logging LogEntry JSON via the base config's
+    google_cloud_logentry_encoding extension, bounds flow control, and refuses a
+    malformed subscription name."""
+    receiver = preset_config("gcp-pubsub-logs")["receivers"]["googlecloudpubsub/logs"]
+    assert receiver["encoding"] == "google_cloud_logentry_encoding/struct", receiver
+    assert receiver["ignore_encoding_error"] is True, receiver
+    assert receiver["flow_control"]["max_outstanding_messages"] == "${env:STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_MESSAGES:-5000}"
+    assert receiver["flow_control"]["max_outstanding_bytes"] == "${env:STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_BYTES:-20971520}"
+    bad = validate(
+        [BASE_CONFIG_ARG, preset_arg("gcp-pubsub-logs")],
+        {"STRUCT_GCP_PUBSUB_SUBSCRIPTION": "not-a-subscription"},
+    )
+    assert bad.returncode != 0 and "projects/<project_id>/subscriptions/<name>" in bad.stdout + bad.stderr, bad.stderr
+
+
 def test_an_unknown_component_is_refused() -> None:
     """The check has teeth: a config naming a component this release lacks fails."""
     result = validate([BASE_CONFIG_ARG, "--config=yaml:receivers::not_a_receiver::endpoint: localhost:1"])
@@ -386,6 +408,7 @@ TESTS = [
     test_a_config_of_the_customers_own_merges_into_a_preset,
     test_presets_pin_the_upstream_defaults_that_changed_under_them,
     test_the_clickhouse_preset_keeps_a_chosen_set_of_what_a_server_exposes,
+    test_the_gcp_pubsub_logs_preset_uses_the_logentry_encoder_and_validates_subscription,
     test_an_unknown_component_is_refused,
 ]
 

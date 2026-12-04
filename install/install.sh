@@ -13,8 +13,8 @@
 # with the ingest key to a file only root can read. `--dry-run` prints every
 # step and changes nothing. `--uninstall` removes everything this script installs.
 #
-# Secrets (the ingest key and anything named *_PASSWORD, *_TOKEN, *_SECRET or
-# *_KEY) never travel as a command-line argument, of this script or of anything
+# Secrets (the ingest key and anything named *_PASSWORD, *_TOKEN, *_SECRET,
+# *_KEY or *_CREDENTIALS) never travel as a command-line argument, of this script or of anything
 # it runs: other users can read arguments from the process list, and audit logs
 # keep them. They come from the environment or from a file. Under sudo use a
 # file, because `sudo NAME=value install.sh` puts the value in sudo's arguments.
@@ -102,7 +102,7 @@ is_setting_name() {
 # be given or shown asks this.
 is_secret() {
   case "$1" in
-    STRUCT_INGEST_KEY|*_PASSWORD|*_TOKEN|*_SECRET|*_KEY) return 0 ;;
+    STRUCT_INGEST_KEY|*_PASSWORD|*_TOKEN|*_SECRET|*_KEY|*_CREDENTIALS) return 0 ;;
     *) return 1 ;;
   esac
 }

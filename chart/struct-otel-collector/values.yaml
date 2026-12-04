@@ -67,13 +67,21 @@ node:
 
 # One collector for the whole cluster (a Deployment with one replica; a second
 # would send every cluster metric twice): workload and node state, and events.
-# Also the place for presets that watch one service, such as redis or postgres.
+# Also the place for presets that watch one service, such as redis, postgres or
+# gcp-pubsub-logs.
 cluster:
   enabled: true
   presets:
     - kubernetes-cluster
   env: []
   extraConfig: {}
+  # Extra annotations on the cluster ServiceAccount, for example
+  # iam.gke.io/gcp-service-account for GKE Workload Identity.
+  serviceAccountAnnotations: {}
+  # Extra volumes and volumeMounts for the cluster Deployment, for example a
+  # Secret holding a GCP service account key file.
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 50m

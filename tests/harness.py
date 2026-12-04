@@ -47,6 +47,7 @@ INGEST_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 # What each preset needs set before its config is complete. Presets not listed
 # validate with their defaults alone.
 PRESET_REQUIRED_ENV: dict[str, dict[str, str]] = {
+    "gcp-pubsub-logs": {"STRUCT_GCP_PUBSUB_SUBSCRIPTION": "projects/test-project/subscriptions/test-sub"},
     "postgres": {"STRUCT_POSTGRES_USERNAME": "monitor", "STRUCT_POSTGRES_PASSWORD": "secret"},
     "mysql": {"STRUCT_MYSQL_USERNAME": "monitor", "STRUCT_MYSQL_PASSWORD": "secret"},
     "prometheus": {"STRUCT_PROMETHEUS_TARGET": "localhost:9100"},

@@ -173,6 +173,18 @@ def test_missing_settings_are_named_before_anything_is_done() -> None:
     assert "STRUCT_POSTGRES_USERNAME" in ok.stdout and "STRUCT_POSTGRES_PASSWORD" in ok.stdout
     assert password not in ok.stdout, "a preset password was printed"
 
+    no_sub = dry_run("--presets", "gcp-pubsub-logs", env={"STRUCT_INGEST_KEY": KEY})
+    assert no_sub.returncode != 0 and "STRUCT_GCP_PUBSUB_SUBSCRIPTION" in no_sub.stderr, no_sub.stderr
+    gcp_ok = dry_run(
+        "--presets", "gcp-pubsub-logs",
+        "--set", "STRUCT_GCP_PUBSUB_SUBSCRIPTION=projects/acme-prod/subscriptions/struct-logs",
+        env={"STRUCT_INGEST_KEY": KEY, "GOOGLE_APPLICATION_CREDENTIALS": "/etc/gcp/sa-key.json"},
+    )
+    assert gcp_ok.returncode == 0, gcp_ok.stderr
+    assert "STRUCT_GCP_PUBSUB_SUBSCRIPTION" in gcp_ok.stdout
+    assert "GOOGLE_APPLICATION_CREDENTIALS" in gcp_ok.stdout
+    assert "/etc/gcp/sa-key.json" not in gcp_ok.stdout, "a credentials setting value was printed"
+
 
 def test_unknown_and_kubernetes_presets_are_refused() -> None:
     unknown = dry_run("--presets", "hosts,nope", env={"STRUCT_INGEST_KEY": KEY})
@@ -236,7 +248,11 @@ def secret_rule(name: str) -> bool:
 
 def test_secrets_are_refused_as_arguments_and_never_reach_another_commands_arguments() -> None:
     # Given by argument, a secret is refused by name, without repeating it, before anything is done.
-    for pair in (f"STRUCT_INGEST_KEY={KEY}", "STRUCT_POSTGRES_PASSWORD=argument-secret-do-not-print"):
+    for pair in (
+        f"STRUCT_INGEST_KEY={KEY}",
+        "STRUCT_POSTGRES_PASSWORD=argument-secret-do-not-print",
+        "GOOGLE_APPLICATION_CREDENTIALS=/secret/key.json",
+    ):
         name, value = pair.split("=", 1)
         refused = dry_run("--presets", "postgres", "--set", pair, env={"STRUCT_INGEST_KEY": KEY})
         assert refused.returncode != 0, refused.stdout
