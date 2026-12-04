@@ -5,8 +5,8 @@ environment to [Struct](https://struct.ai). It is the upstream
 [OpenTelemetry Collector (contrib)](https://github.com/open-telemetry/opentelemetry-collector-contrib)
 with Struct's configuration: a base config that sends to Struct ingest, and presets
 you add for what you run (hosts, Kubernetes, Docker, Postgres, MySQL, Redis, MongoDB,
-Kafka, Redpanda, Temporal, NGINX, ClickHouse, any Prometheus endpoint, and OTLP from
-your own applications).
+Kafka, Redpanda, Temporal, NGINX, ClickHouse, Google Cloud Logging over Pub/Sub,
+any Prometheus endpoint, and OTLP from your own applications).
 
 Each release publishes three things under one version, `<upstream>-<n>`: the
 upstream collector release it wraps, then Struct's revision of it.
@@ -73,6 +73,124 @@ docker run -e STRUCT_INGEST_KEY structai/struct-otel-collector:<version> \
 Each preset is one more `--config` argument. If Docker Hub's limits on anonymous pulls
 get in the way, use `ghcr.io/struct-dot-ai/struct-otel-collector:<version>`, the same
 image.
+
+## Google Cloud Logging over Pub/Sub (`gcp-pubsub-logs`)
+
+The `gcp-pubsub-logs` preset reads Cloud Logging `LogEntry` JSON messages from a
+Google Cloud Pub/Sub pull subscription (Cloud Run request and stdout/stderr logs,
+GKE, Cloud Functions, GCE, load balancers, audit logs) and forwards them to Struct.
+
+### 1. Set up GCP (sink, topic, subscription, IAM)
+
+```bash
+PROJECT_ID="my-gcp-project"
+TOPIC="struct-logs"
+SUBSCRIPTION="struct-logs-sub"
+COLLECTOR_SA="struct-collector@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# 1. Create a Pub/Sub topic and a dedicated Pull subscription.
+#    If you already export Cloud Logging to a topic for another tool (e.g. Datadog),
+#    you can create a second subscription on that existing topic to run side by side.
+gcloud pubsub topics create "$TOPIC" --project="$PROJECT_ID"
+gcloud pubsub subscriptions create "$SUBSCRIPTION" \
+  --topic="$TOPIC" \
+  --project="$PROJECT_ID"
+
+# 2. Create a Cloud Logging sink targeting the topic (omit --log-filter to export all logs)
+#    and grant its writer identity permission to publish.
+gcloud logging sinks create struct-pubsub-sink \
+  "pubsub.googleapis.com/projects/${PROJECT_ID}/topics/${TOPIC}" \
+  --project="$PROJECT_ID" \
+  --log-filter='resource.type="cloud_run_revision"'
+
+SINK_WRITER="$(gcloud logging sinks describe struct-pubsub-sink \
+  --project="$PROJECT_ID" --format='value(writerIdentity)')"
+gcloud pubsub topics add-iam-policy-binding "$TOPIC" \
+  --project="$PROJECT_ID" \
+  --member="$SINK_WRITER" \
+  --role="roles/pubsub.publisher"
+
+# 3. Grant the collector's service account Pub/Sub Subscriber on the subscription.
+gcloud pubsub subscriptions add-iam-policy-binding "$SUBSCRIPTION" \
+  --project="$PROJECT_ID" \
+  --member="serviceAccount:${COLLECTOR_SA}" \
+  --role="roles/pubsub.subscriber"
+```
+
+### 2. Run the collector
+
+On GCE, GKE (with Workload Identity), or Cloud Run, the collector uses Application
+Default Credentials (ADC) automatically. Outside GCP, mount a service account JSON
+key file readable by the collector and set `GOOGLE_APPLICATION_CREDENTIALS` to its path.
+
+**Docker or Cloud Run:**
+
+```bash
+docker run \
+  -e STRUCT_INGEST_KEY \
+  -e OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production,deployment.environment=production" \
+  -e STRUCT_COLLECTOR_RESOURCE_DETECTORS='[env]' \
+  -e STRUCT_GCP_PUBSUB_PROJECT="my-gcp-project" \
+  -e STRUCT_GCP_PUBSUB_SUBSCRIPTION="projects/my-gcp-project/subscriptions/struct-logs-sub" \
+  -e GOOGLE_APPLICATION_CREDENTIALS="/var/secrets/gcp/key.json" \
+  -v /path/to/key.json:/var/secrets/gcp/key.json:ro \
+  structai/struct-otel-collector:<version> \
+  --config=/etc/struct-otel-collector/config.yaml \
+  --config=/etc/struct-otel-collector/presets/gcp-pubsub-logs.yaml
+```
+
+Omit `-e GOOGLE_APPLICATION_CREDENTIALS` and `-v ...` on Cloud Run or GCE when using
+an attached service account. Setting `STRUCT_COLLECTOR_RESOURCE_DETECTORS='[env]'`
+prevents the collector container's own host or instance attributes from being stamped
+onto logs forwarded for other services.
+
+**GKE (Helm chart):**
+
+Add `gcp-pubsub-logs` to `cluster.presets`, pass `STRUCT_GCP_PUBSUB_SUBSCRIPTION` in
+`cluster.env`, and bind the cluster `ServiceAccount` with GKE Workload Identity
+(`cluster.serviceAccountAnnotations`), or mount a key Secret with `cluster.extraVolumes`
+and `cluster.extraVolumeMounts`:
+
+```yaml
+cluster:
+  presets:
+    - kubernetes-cluster
+    - gcp-pubsub-logs
+  serviceAccountAnnotations:
+    iam.gke.io/gcp-service-account: struct-collector@my-gcp-project.iam.gserviceaccount.com
+  env:
+    - name: STRUCT_GCP_PUBSUB_SUBSCRIPTION
+      value: projects/my-gcp-project/subscriptions/struct-logs-sub
+```
+
+**Linux (`install.sh`):**
+
+```bash
+STRUCT_INGEST_KEY="pk-..." \
+STRUCT_GCP_PUBSUB_SUBSCRIPTION="projects/my-gcp-project/subscriptions/struct-logs-sub" \
+GOOGLE_APPLICATION_CREDENTIALS="/etc/struct-otel-collector/gcp-key.json" \
+  sudo --preserve-env=STRUCT_INGEST_KEY,STRUCT_GCP_PUBSUB_SUBSCRIPTION,GOOGLE_APPLICATION_CREDENTIALS \
+  bash struct-otel-collector-install.sh --presets gcp-pubsub-logs --environment production
+```
+
+### What it maps and operating notes
+
+- **Decoding**: Uses the built-in `google_cloud_logentry_encoding` extension to decode
+  `LogEntry` JSON into OpenTelemetry logs (timestamps, severity, trace/span IDs for
+  log-to-trace correlation, `httpRequest` fields, `sourceLocation`, `gcp.project`,
+  `cloud.resource_id` from `logName`, `gcp.resource_type`, and `gcp.label.*`).
+- **Resource mapping**: Sets `service.name` from `resource.labels.service_name` (Cloud
+  Run), `job_name` (Cloud Run jobs), `function_name` (Cloud Functions), `module_id` (App
+  Engine), or `container_name` / `pod_name` (GKE), falling back to
+  `STRUCT_GCP_PUBSUB_LOGS_SERVICE_NAME` (`gcp-logs`). Sets `cloud.provider` (`gcp`),
+  `cloud.account.id`, `cloud.region`, `cloud.availability_zone`, `k8s.*`, and `host.id`
+  when present in the `LogEntry`.
+- **Structured `jsonPayload`**: Lifts top-level keys of `jsonPayload` into log record
+  attributes and promotes `message` or `msg` to the log body.
+- **Scaling and cost**: Multiple collector replicas can share one pull subscription;
+  Pub/Sub load-balances messages across them. Run the collector in the same GCP region as
+  your logs and Pub/Sub traffic to avoid cross-region egress charges. See the header of
+  `config/presets/gcp-pubsub-logs.yaml` for flow-control tuning settings.
 
 ## What is in this repository
 

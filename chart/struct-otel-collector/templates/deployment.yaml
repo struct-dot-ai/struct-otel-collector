@@ -88,6 +88,9 @@ spec:
               mountPath: /etc/struct-otel-collector-extra
               readOnly: true
             {{- end }}
+            {{- with .Values.cluster.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: state
           emptyDir: {}
@@ -95,6 +98,9 @@ spec:
         - name: extra-config
           configMap:
             name: {{ include "struct-otel-collector.fullname" . }}-cluster-extra
+        {{- end }}
+        {{- with .Values.cluster.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.cluster.nodeSelector }}
       nodeSelector:

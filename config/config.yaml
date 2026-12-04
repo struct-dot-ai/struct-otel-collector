@@ -36,6 +36,9 @@ extensions:
     directory: ${env:STRUCT_COLLECTOR_STATE_DIR:-/var/lib/struct-otel-collector}
     create_directory: true
     timeout: 2s
+  # Decodes Google Cloud Logging LogEntry JSON (used by the gcp-pubsub-logs
+  # preset). Stateless; does nothing unless a receiver names it.
+  google_cloud_logentry_encoding/struct: {}
 
 receivers:
   # The collector's own metrics: the liveness signal for this install, and the
@@ -116,7 +119,7 @@ exporters:
       max_elapsed_time: 0s
 
 service:
-  extensions: [health_check, file_storage/struct]
+  extensions: [health_check, file_storage/struct, google_cloud_logentry_encoding/struct]
   telemetry:
     # The name the collector's own metrics arrive under.
     resource:

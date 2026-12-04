@@ -322,6 +322,42 @@ def test_presets_settings_and_extra_config_reach_the_collector() -> None:
     assert not [d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-node-extra")]
 
 
+def test_gcp_pubsub_logs_preset_with_workload_identity_and_volumes_renders_and_validates() -> None:
+    docs = render(
+        f"ingest.key={KEY}",
+        "environment=production",
+        "clusterName=gke-prod",
+        'json:cluster.presets=["kubernetes-cluster","gcp-pubsub-logs"]',
+        'json:cluster.serviceAccountAnnotations={"iam.gke.io/gcp-service-account":"collector@acme-prod.iam.gserviceaccount.com"}',
+        'json:cluster.env=[{"name":"STRUCT_GCP_PUBSUB_SUBSCRIPTION","value":"projects/acme-prod/subscriptions/struct-logs"}]',
+        'json:cluster.extraVolumes=[{"name":"gcp-key","secret":{"secretName":"gcp-sa-key"}}]',
+        'json:cluster.extraVolumeMounts=[{"name":"gcp-key","mountPath":"/var/secrets/gcp","readOnly":true}]',
+    )
+    cluster = one(docs, "Deployment")
+    assert container(cluster)["args"] == [
+        "--config=/etc/struct-otel-collector/config.yaml",
+        "--config=/etc/struct-otel-collector/presets/kubernetes-cluster.yaml",
+        "--config=/etc/struct-otel-collector/presets/gcp-pubsub-logs.yaml",
+    ]
+    assert env_by_name(cluster)["STRUCT_GCP_PUBSUB_SUBSCRIPTION"]["value"] == "projects/acme-prod/subscriptions/struct-logs"
+    sa = one(docs, "ServiceAccount", "-cluster")
+    assert sa["metadata"]["annotations"] == {
+        "iam.gke.io/gcp-service-account": "collector@acme-prod.iam.gserviceaccount.com"
+    }
+    assert "annotations" not in one(docs, "ServiceAccount", "-node")["metadata"]
+    mounts = {m["mountPath"]: m for m in container(cluster)["volumeMounts"]}
+    assert mounts["/var/secrets/gcp"] == {"name": "gcp-key", "mountPath": "/var/secrets/gcp", "readOnly": True}
+    volumes = {v["name"]: v for v in cluster["spec"]["template"]["spec"]["volumes"]}
+    assert volumes["gcp-key"] == {"name": "gcp-key", "secret": {"secretName": "gcp-sa-key"}}
+    result = validate(
+        container(cluster)["args"],
+        literal_env(cluster),
+        kubernetes=True,
+        empty_mounts=["/var/secrets/gcp"],
+    )
+    assert result.returncode == 0, f"cluster with gcp-pubsub-logs:\n{result.stdout}\n{result.stderr}"
+
+
 def test_default_presets_exist_in_the_image() -> None:
     values = yaml.safe_load((CHART_DIR / "values.yaml").read_text())
     for half in ("node", "cluster"):
@@ -405,6 +441,7 @@ TESTS = [
     test_the_key_is_required_unless_a_secret_is_named,
     test_each_half_can_be_switched_off,
     test_presets_settings_and_extra_config_reach_the_collector,
+    test_gcp_pubsub_logs_preset_with_workload_identity_and_volumes_renders_and_validates,
     test_identity_is_the_node_for_the_node_collector_and_the_cluster_for_the_cluster_collector,
     test_the_kubelet_is_reached_at_the_nodes_address_and_ipv6_can_be_bracketed,
     test_the_node_collector_reads_pod_logs_and_nothing_else_of_the_node,

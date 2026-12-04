@@ -44,6 +44,8 @@ import gzip
 import json
 import os
 import re
+import socket
+import struct
 import threading
 import urllib.error
 import urllib.request
@@ -53,6 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from harness import (
     BASE_CONFIG_ARG,
     INGEST_MAX_BODY_BYTES,
+    PACKAGE_DIR,
     RUN_ID,
     build_image,
     clickhouse_kept,
@@ -191,6 +194,197 @@ class IngestStandIn:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_bytes(field_number: int, data: bytes) -> bytes:
+    return _pb_varint((field_number << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _encode_streaming_pull_response(messages: list[tuple[str, str, bytes]]) -> bytes:
+    """Encode a google.pubsub.v1.StreamingPullResponse protobuf."""
+    out = bytearray()
+    for ack_id, message_id, data in messages:
+        pubsub_msg = _pb_bytes(1, data) + _pb_bytes(3, message_id.encode())
+        received = _pb_bytes(1, ack_id.encode()) + _pb_bytes(2, pubsub_msg)
+        out += _pb_bytes(1, received)
+    return bytes(out)
+
+
+def _parse_streaming_pull_request(data: bytes) -> tuple[str, list[str]]:
+    """Extract subscription (field 1) and ack_ids (field 2) from StreamingPullRequest."""
+    subscription, ack_ids, at, end = "", [], 0, len(data)
+    while at < end:
+        tag = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            tag |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                break
+            shift += 7
+        field_number, wire_type = tag >> 3, tag & 7
+        if wire_type == 0:
+            while data[at] & 0x80:
+                at += 1
+            at += 1
+        elif wire_type == 2:
+            length = shift = 0
+            while True:
+                byte = data[at]
+                at += 1
+                length |= (byte & 0x7F) << shift
+                if not (byte & 0x80):
+                    break
+                shift += 7
+            value = data[at:at + length]
+            at += length
+            if field_number == 1:
+                subscription = value.decode("utf-8", errors="replace")
+            elif field_number == 2:
+                ack_ids.append(value.decode("utf-8", errors="replace"))
+        elif wire_type == 1:
+            at += 8
+        elif wire_type == 5:
+            at += 4
+        else:
+            break
+    return subscription, ack_ids
+
+
+def _h2_frame(frame_type: int, flags: int, stream_id: int, payload: bytes) -> bytes:
+    length = len(payload)
+    return (
+        bytes([(length >> 16) & 0xFF, (length >> 8) & 0xFF, length & 0xFF, frame_type, flags])
+        + struct.pack("!I", stream_id & 0x7FFFFFFF)
+        + payload
+    )
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise EOFError()
+        buf += chunk
+    return bytes(buf)
+
+
+class PubSubStandIn:
+    """Minimal cleartext HTTP/2 gRPC server for google.pubsub.v1.Subscriber/StreamingPull.
+
+    Delivers `messages` once when the collector opens a StreamingPull stream and records
+    the subscription name and every ack_id the collector sends back.
+    """
+
+    def __init__(self, host: str, messages: list[tuple[str, str, bytes]]) -> None:
+        self._messages = list(messages)
+        self.subscription: str | None = None
+        self._acked: list[str] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._conns: list[socket.socket] = []
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind((host, 0))
+        self._sock.listen(5)
+        self._sock.settimeout(0.5)
+        self.address = f"{host}:{self._sock.getsockname()[1]}"
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def acked(self) -> list[str]:
+        with self._lock:
+            return list(self._acked)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self._conns.append(conn)
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        conn.settimeout(0.5)
+        try:
+            if _recv_exact(conn, 24) != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":
+                return
+            conn.sendall(_h2_frame(0x4, 0x0, 0, b""))  # server SETTINGS
+            # Indexed :status 200 (0x88) + literal content-type: application/grpc
+            resp_headers = b"\x88\x00\x0ccontent-type\x10application/grpc"
+            sent = False
+            buffers: dict[int, bytearray] = {}
+            while not self._stop.is_set():
+                try:
+                    header = _recv_exact(conn, 9)
+                except socket.timeout:
+                    continue
+                length = (header[0] << 16) | (header[1] << 8) | header[2]
+                frame_type, flags = header[3], header[4]
+                stream_id = struct.unpack("!I", header[5:9])[0] & 0x7FFFFFFF
+                payload = _recv_exact(conn, length) if length else b""
+                if frame_type == 0x4 and not (flags & 0x1):  # SETTINGS
+                    conn.sendall(_h2_frame(0x4, 0x1, 0, b""))
+                elif frame_type == 0x6 and not (flags & 0x1):  # PING
+                    conn.sendall(_h2_frame(0x6, 0x1, 0, payload))
+                elif frame_type == 0x1 and not sent:  # HEADERS
+                    conn.sendall(_h2_frame(0x1, 0x4, stream_id, resp_headers))
+                elif frame_type == 0x0:  # DATA
+                    if length > 0:
+                        increment = struct.pack("!I", length)
+                        conn.sendall(_h2_frame(0x8, 0x0, 0, increment))
+                        conn.sendall(_h2_frame(0x8, 0x0, stream_id, increment))
+                    buf = buffers.setdefault(stream_id, bytearray())
+                    buf += payload
+                    while len(buf) >= 5:
+                        msg_len = struct.unpack("!I", buf[1:5])[0]
+                        if len(buf) < 5 + msg_len:
+                            break
+                        raw = bytes(buf[5:5 + msg_len])
+                        del buf[:5 + msg_len]
+                        subscription, ack_ids = _parse_streaming_pull_request(raw)
+                        with self._lock:
+                            if subscription:
+                                self.subscription = subscription
+                            if ack_ids:
+                                self._acked.extend(ack_ids)
+                        if subscription and not sent:
+                            body = _encode_streaming_pull_response(self._messages)
+                            grpc_frame = b"\x00" + struct.pack("!I", len(body)) + body
+                            for offset in range(0, len(grpc_frame), 16384):
+                                conn.sendall(_h2_frame(0x0, 0x0, stream_id, grpc_frame[offset:offset + 16384]))
+                            sent = True
+        except (EOFError, OSError):
+            pass
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        with self._lock:
+            for conn in self._conns:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
 
 def has_string_attribute(body: bytes, key: str, value: str) -> bool:
@@ -806,6 +1000,156 @@ def test_applications_send_through_the_collector_with_the_otlp_preset() -> None:
         stop_collector()
 
 
+def test_the_gcp_pubsub_logs_preset_decodes_log_entries_and_maps_attributes() -> None:
+    """Cloud Logging LogEntry JSON from Pub/Sub lands at Struct ingest with service.name,
+    cloud/k8s resource attributes, severity, trace/span IDs, HTTP request fields, and
+    lifted jsonPayload fields; malformed messages are dropped and acked without stalling."""
+    gateway = network_gateway()
+    ingest = IngestStandIn(gateway)
+    fixture = json.loads((PACKAGE_DIR / "tests" / "fixtures" / "gcp-pubsub-log-entries.json").read_text())
+    messages = [
+        (f"ack-{i}", f"msg-{i}", json.dumps(entry).encode())
+        for i, entry in enumerate(fixture)
+    ]
+    # A malformed message proves ignore_encoding_error drops and acks it rather than stalling.
+    messages.append(("ack-bad", "msg-bad", b"{not-valid-json"))
+    pubsub = PubSubStandIn(gateway, messages)
+    subscription = "projects/acme-prod/subscriptions/struct-logs"
+    try:
+        start_collector(
+            [BASE_CONFIG_ARG, preset_arg("gcp-pubsub-logs")],
+            {
+                "STRUCT_INGEST_URL": ingest.url,
+                "STRUCT_INGEST_KEY": INGEST_KEY,
+                "OTEL_RESOURCE_ATTRIBUTES": f"deployment.environment.name={ENVIRONMENT},deployment.environment={ENVIRONMENT}",
+                "STRUCT_COLLECTOR_RESOURCE_DETECTORS": "[env]",
+                "STRUCT_GCP_PUBSUB_PROJECT": "acme-prod",
+                "STRUCT_GCP_PUBSUB_SUBSCRIPTION": subscription,
+                "STRUCT_GCP_PUBSUB_ENDPOINT": pubsub.address,
+                "STRUCT_GCP_PUBSUB_INSECURE": "true",
+                "STRUCT_GCP_PUBSUB_ACK_BATCH_DURATION": "200ms",
+            },
+        )
+
+        expected_uids = [entry["insertId"] for entry in fixture]
+
+        def entry_for(uid: str) -> bytes | None:
+            for request in ingest.snapshot():
+                if request.path != "/v1/logs":
+                    continue
+                for entry in resource_entries(request.body):
+                    if has_string_attribute(entry, "log.record.uid", uid):
+                        return entry
+            return None
+
+        try:
+            wait_for(
+                lambda: all(entry_for(uid) is not None for uid in expected_uids) and len(pubsub.acked()) >= len(messages),
+                timeout=90,
+                what="all fixture GCP LogEntries to reach ingest and all Pub/Sub messages to be acked",
+                interval=0.5,
+            )
+        except TimeoutError as error:
+            missing = [uid for uid in expected_uids if entry_for(uid) is None]
+            raise AssertionError(f"{error}; missing {missing}; acked {pubsub.acked()}\n{collector_logs()}") from None
+
+        assert pubsub.subscription == subscription, pubsub.subscription
+        assert sorted(pubsub.acked()) == sorted(ack_id for ack_id, _, _ in messages), pubsub.acked()
+
+        log_requests = [request for request in ingest.snapshot() if request.path == "/v1/logs"]
+        assert log_requests
+        for request in log_requests:
+            assert request.headers.get("x-struct-ingest-key") == INGEST_KEY
+            assert request.headers.get("content-type") == "application/x-protobuf"
+            assert request.headers.get("content-encoding") == "gzip"
+
+        # 1. Cloud Run HTTP request log: service.name, cloud.*, trace/span IDs, HTTP fields.
+        req = entry_for("req-001")
+        assert req is not None
+        for key, value in (
+            ("service.name", "checkout-api"),
+            ("cloud.provider", "gcp"),
+            ("cloud.account.id", "acme-prod"),
+            ("cloud.region", "us-central1"),
+            ("gcp.project", "acme-prod"),
+            ("cloud.resource_id", "run.googleapis.com%2Frequests"),
+            ("gcp.resource_type", "cloud_run_revision"),
+            ("gcp.label.service_name", "checkout-api"),
+            ("gcp.label.revision_name", "checkout-api-00012-xyz"),
+            ("deployment.environment.name", ENVIRONMENT),
+            ("http.request.method", "POST"),
+            ("url.path", "/v1/orders"),
+            ("url.domain", "checkout.example.com"),
+            ("user_agent.original", "curl/8.5.0"),
+            ("network.protocol.name", "http"),
+            ("network.protocol.version", "1.1"),
+            ("gcp.label.instance_id", "00bf4bf02da1"),
+        ):
+            assert has_string_attribute(req, key, value), f"req-001 missing {key}={value}"
+        assert bytes.fromhex("4ebc71f1def9274798cac4e8960d0095") in req, "req-001 missing trace_id"
+        assert bytes.fromhex("0123456789abcdef") in req, "req-001 missing span_id"
+        assert b"INFO" in req
+
+        # 2. Cloud Run structured JSON stdout log: jsonPayload lifted, message promoted to body.
+        app = entry_for("app-002")
+        assert app is not None
+        for key, value in (
+            ("service.name", "checkout-api"),
+            ("cloud.region", "us-central1"),
+            ("order_id", "ord-999"),
+        ):
+            assert has_string_attribute(app, key, value), f"app-002 missing {key}={value}"
+        assert b"order created successfully" in app, "app-002 missing promoted message body"
+        assert not has_string_attribute(app, "message", "order created successfully"), (
+            "app-002 duplicated promoted message in attributes"
+        )
+        assert bytes.fromhex("4ebc71f1def9274798cac4e8960d0095") in app, "app-002 missing trace_id"
+        assert bytes.fromhex("fedcba9876543210") in app, "app-002 missing span_id"
+        assert b"WARNING" in app
+
+        # 3. Cloud Run plain text stderr log.
+        txt = entry_for("txt-003")
+        assert txt is not None
+        assert has_string_attribute(txt, "service.name", "billing-worker")
+        assert has_string_attribute(txt, "cloud.region", "europe-west1")
+        assert b"connection reset by peer" in txt and b"ERROR" in txt
+
+        # 4. GKE container log: service.name from container_name, k8s.* mapped, msg promoted.
+        gke = entry_for("gke-004")
+        assert gke is not None
+        for key, value in (
+            ("service.name", "ledger"),
+            ("k8s.cluster.name", "prod-gke"),
+            ("k8s.namespace.name", "payments"),
+            ("k8s.pod.name", "ledger-6d8f9c-abc"),
+            ("k8s.container.name", "ledger"),
+            ("cloud.region", "us-east1"),
+        ):
+            assert has_string_attribute(gke, key, value), f"gke-004 missing {key}={value}"
+        assert b"cache warmed" in gke, "gke-004 missing promoted msg body"
+        assert not has_string_attribute(gke, "msg", "cache warmed"), "gke-004 duplicated promoted msg in attributes"
+
+        # 5. Fallback global resource: default service.name=gcp-logs.
+        glb = entry_for("glb-005")
+        assert glb is not None
+        for key, value in (
+            ("service.name", "gcp-logs"),
+            ("cloud.provider", "gcp"),
+            ("cloud.account.id", "acme-prod"),
+            ("gcp.resource_type", "global"),
+        ):
+            assert has_string_attribute(glb, key, value), f"glb-005 missing {key}={value}"
+        assert b"global audit note" in glb and b"NOTICE" in glb
+
+        whole_log = docker("logs", COLLECTOR)
+        stale = deprecation_warnings(whole_log.stderr + whole_log.stdout)
+        assert not stale, stale
+    finally:
+        pubsub.close()
+        ingest.close()
+        stop_collector()
+
+
 TESTS = [
     test_presets_reach_ingest_with_the_key_and_survive_refusals,
     test_the_kubernetes_presets_start_without_a_deprecation_warning,
@@ -815,6 +1159,7 @@ TESTS = [
     test_a_full_queue_refuses_new_data_and_everything_it_accepted_arrives,
     test_one_record_larger_than_a_request_is_dropped_and_logged,
     test_applications_send_through_the_collector_with_the_otlp_preset,
+    test_the_gcp_pubsub_logs_preset_decodes_log_entries_and_maps_attributes,
 ]
 
 

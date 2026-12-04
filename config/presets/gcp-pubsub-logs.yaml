@@ -1,0 +1,95 @@
+# Preset: Google Cloud Logging logs exported through a Cloud Logging sink to a
+# Pub/Sub topic and pull subscription (Cloud Run, GKE, Cloud Functions, GCE,
+# load balancers, audit logs, and any other Cloud Logging LogEntry JSON).
+#
+# Run one or more collectors on the same pull subscription: Pub/Sub distributes
+# messages across subscribers. Give the collector's GCP service account
+# roles/pubsub.subscriber on the subscription. On GCE, GKE (Workload Identity)
+# or Cloud Run, Application Default Credentials (ADC) work automatically;
+# outside GCP, set GOOGLE_APPLICATION_CREDENTIALS to the path of a service
+# account JSON key file readable by the collector user.
+#
+# When running on a host or Cloud Run service as a log forwarder for other
+# services, set STRUCT_COLLECTOR_RESOURCE_DETECTORS="[env]" so the collector's
+# own host name or instance ID is not stamped onto forwarded logs. The Helm
+# chart's cluster Deployment sets that already.
+#
+# Settings:
+#   STRUCT_GCP_PUBSUB_SUBSCRIPTION              required; full subscription resource name,
+#                                               projects/<project>/subscriptions/<name>
+#   STRUCT_GCP_PUBSUB_PROJECT                   optional; GCP project ID (the subscription
+#                                               name already carries it)
+#   GOOGLE_APPLICATION_CREDENTIALS              optional; path to a GCP service account JSON
+#                                               key file (omit on GCP to use ADC)
+#   STRUCT_GCP_PUBSUB_LOGS_SERVICE_NAME         default gcp-logs; fallback service.name when
+#                                               the LogEntry carries no service, job,
+#                                               function, module, container or pod label
+#   STRUCT_GCP_PUBSUB_ENDPOINT                  optional; override the Pub/Sub gRPC endpoint
+#                                               (for example a regional endpoint or emulator)
+#   STRUCT_GCP_PUBSUB_INSECURE                  default false; true skips TLS (only takes
+#                                               effect when STRUCT_GCP_PUBSUB_ENDPOINT is set)
+#   STRUCT_GCP_PUBSUB_ACK_BATCH_DURATION        default 1s; how often processed messages are acked
+#   STRUCT_GCP_PUBSUB_STREAM_ACK_DEADLINE       default 60s; Pub/Sub stream ack deadline (10s-600s)
+#   STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_MESSAGES  default 5000; flow control cap on in-flight messages
+#   STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_BYTES     default 20971520; flow control cap in bytes (20 MiB)
+
+receivers:
+  googlecloudpubsub/logs:
+    project: ${env:STRUCT_GCP_PUBSUB_PROJECT:-}
+    subscription: ${env:STRUCT_GCP_PUBSUB_SUBSCRIPTION}
+    endpoint: ${env:STRUCT_GCP_PUBSUB_ENDPOINT:-}
+    insecure: ${env:STRUCT_GCP_PUBSUB_INSECURE:-false}
+    # Uses the google_cloud_logentry_encoding extension defined in config.yaml
+    # (the receiver's built-in cloud_logging encoding was removed in upstream 0.132.0).
+    encoding: google_cloud_logentry_encoding/struct
+    # Drop messages that cannot be decoded as LogEntry JSON instead of letting
+    # Pub/Sub redeliver them forever; failures are counted in
+    # receiver.googlecloudpubsub.encoding_error. Override to false via extra
+    # config if the subscription uses a dead-letter topic.
+    ignore_encoding_error: true
+    flow_control:
+      trigger_ack_batch_duration: ${env:STRUCT_GCP_PUBSUB_ACK_BATCH_DURATION:-1s}
+      stream_ack_deadline: ${env:STRUCT_GCP_PUBSUB_STREAM_ACK_DEADLINE:-60s}
+      max_outstanding_messages: ${env:STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_MESSAGES:-5000}
+      max_outstanding_bytes: ${env:STRUCT_GCP_PUBSUB_MAX_OUTSTANDING_BYTES:-20971520}
+
+processors:
+  # Maps decoded Cloud Logging resource labels to OpenTelemetry resource
+  # attributes (service.name, cloud.*, k8s.*, host.id) before
+  # resource_detection/struct runs, and lifts structured jsonPayload fields
+  # into log attributes while promoting message/msg to the log body.
+  transform/gcp_pubsub_logs:
+    error_mode: ignore
+    log_statements:
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.service_name"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.service_name"] != nil
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.job_name"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.job_name"] != nil
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.function_name"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.function_name"] != nil
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.module_id"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.module_id"] != nil
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.container_name"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.container_name"] != nil
+      - set(resource.attributes["service.name"], resource.attributes["gcp.label.pod_name"]) where resource.attributes["service.name"] == nil and resource.attributes["gcp.label.pod_name"] != nil
+      - set(resource.attributes["service.name"], "${env:STRUCT_GCP_PUBSUB_LOGS_SERVICE_NAME:-gcp-logs}") where resource.attributes["service.name"] == nil
+      - set(resource.attributes["cloud.provider"], "gcp") where resource.attributes["cloud.provider"] == nil
+      - set(resource.attributes["cloud.account.id"], resource.attributes["gcp.project"]) where resource.attributes["cloud.account.id"] == nil and resource.attributes["gcp.project"] != nil
+      - set(resource.attributes["cloud.account.id"], resource.attributes["gcp.label.project_id"]) where resource.attributes["cloud.account.id"] == nil and resource.attributes["gcp.label.project_id"] != nil
+      - set(resource.attributes["cloud.region"], resource.attributes["gcp.label.location"]) where resource.attributes["cloud.region"] == nil and resource.attributes["gcp.label.location"] != nil
+      - set(resource.attributes["cloud.region"], resource.attributes["gcp.label.region"]) where resource.attributes["cloud.region"] == nil and resource.attributes["gcp.label.region"] != nil
+      - set(resource.attributes["cloud.availability_zone"], resource.attributes["gcp.label.zone"]) where resource.attributes["cloud.availability_zone"] == nil and resource.attributes["gcp.label.zone"] != nil
+      - set(resource.attributes["k8s.cluster.name"], resource.attributes["gcp.label.cluster_name"]) where resource.attributes["k8s.cluster.name"] == nil and resource.attributes["gcp.label.cluster_name"] != nil
+      - set(resource.attributes["k8s.namespace.name"], resource.attributes["gcp.label.namespace_name"]) where resource.attributes["k8s.namespace.name"] == nil and resource.attributes["gcp.label.namespace_name"] != nil
+      - set(resource.attributes["k8s.pod.name"], resource.attributes["gcp.label.pod_name"]) where resource.attributes["k8s.pod.name"] == nil and resource.attributes["gcp.label.pod_name"] != nil
+      - set(resource.attributes["k8s.container.name"], resource.attributes["gcp.label.container_name"]) where resource.attributes["k8s.container.name"] == nil and resource.attributes["gcp.label.container_name"] != nil
+      - set(resource.attributes["host.id"], resource.attributes["gcp.label.instance_id"]) where resource.attributes["host.id"] == nil and resource.attributes["gcp.label.instance_id"] != nil
+      - set(log.cache["promoted"], "message") where IsMap(log.body) and IsString(log.body["message"])
+      - set(log.cache["promoted"], "msg") where log.cache["promoted"] == nil and IsMap(log.body) and IsString(log.body["msg"])
+      - merge_maps(log.attributes, log.body, "insert") where IsMap(log.body)
+      - set(log.body, log.body["message"]) where log.cache["promoted"] == "message"
+      - delete_key(log.attributes, "message") where log.cache["promoted"] == "message"
+      - set(log.body, log.body["msg"]) where log.cache["promoted"] == "msg"
+      - delete_key(log.attributes, "msg") where log.cache["promoted"] == "msg"
+
+service:
+  pipelines:
+    logs/gcp_pubsub_logs:
+      receivers: [googlecloudpubsub/logs]
+      processors: [memory_limiter, transform/gcp_pubsub_logs, resource_detection/struct]
+      exporters: [otlp_http/struct]

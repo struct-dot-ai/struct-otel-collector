@@ -1,0 +1,108 @@
+[
+  {
+    "insertId": "req-001",
+    "httpRequest": {
+      "requestMethod": "POST",
+      "requestUrl": "https://checkout.example.com/v1/orders?currency=USD",
+      "requestSize": "256",
+      "status": 201,
+      "responseSize": "512",
+      "userAgent": "curl/8.5.0",
+      "remoteIp": "203.0.113.10",
+      "serverIp": "10.0.0.5",
+      "latency": "0.042s",
+      "protocol": "HTTP/1.1"
+    },
+    "resource": {
+      "type": "cloud_run_revision",
+      "labels": {
+        "project_id": "acme-prod",
+        "service_name": "checkout-api",
+        "revision_name": "checkout-api-00012-xyz",
+        "location": "us-central1",
+        "configuration_name": "checkout-api"
+      }
+    },
+    "timestamp": "2026-12-03T12:00:00.123456Z",
+    "receiveTimestamp": "2026-12-03T12:00:00.500000Z",
+    "severity": "INFO",
+    "logName": "projects/acme-prod/logs/run.googleapis.com%2Frequests",
+    "trace": "projects/acme-prod/traces/4ebc71f1def9274798cac4e8960d0095",
+    "spanId": "0123456789abcdef",
+    "traceSampled": true,
+    "labels": {
+      "instanceId": "00bf4bf02da1"
+    }
+  },
+  {
+    "insertId": "app-002",
+    "jsonPayload": {
+      "message": "order created successfully",
+      "order_id": "ord-999",
+      "amount_cents": 4200
+    },
+    "resource": {
+      "type": "cloud_run_revision",
+      "labels": {
+        "project_id": "acme-prod",
+        "service_name": "checkout-api",
+        "revision_name": "checkout-api-00012-xyz",
+        "location": "us-central1"
+      }
+    },
+    "timestamp": "2026-12-03T12:00:01.000000Z",
+    "severity": "WARNING",
+    "logName": "projects/acme-prod/logs/run.googleapis.com%2Fstdout",
+    "trace": "projects/acme-prod/traces/4ebc71f1def9274798cac4e8960d0095",
+    "spanId": "fedcba9876543210"
+  },
+  {
+    "insertId": "txt-003",
+    "textPayload": "connection reset by peer",
+    "resource": {
+      "type": "cloud_run_revision",
+      "labels": {
+        "project_id": "acme-prod",
+        "service_name": "billing-worker",
+        "location": "europe-west1"
+      }
+    },
+    "timestamp": "2026-12-03T12:00:02.000000Z",
+    "severity": "ERROR",
+    "logName": "projects/acme-prod/logs/run.googleapis.com%2Fstderr"
+  },
+  {
+    "insertId": "gke-004",
+    "jsonPayload": {
+      "msg": "cache warmed",
+      "entries": 128
+    },
+    "resource": {
+      "type": "k8s_container",
+      "labels": {
+        "project_id": "acme-prod",
+        "cluster_name": "prod-gke",
+        "namespace_name": "payments",
+        "pod_name": "ledger-6d8f9c-abc",
+        "container_name": "ledger",
+        "location": "us-east1"
+      }
+    },
+    "timestamp": "2026-12-03T12:00:03.000000Z",
+    "severity": "INFO",
+    "logName": "projects/acme-prod/logs/stdout"
+  },
+  {
+    "insertId": "glb-005",
+    "textPayload": "global audit note",
+    "resource": {
+      "type": "global",
+      "labels": {
+        "project_id": "acme-prod"
+      }
+    },
+    "timestamp": "2026-12-03T12:00:04.000000Z",
+    "severity": "NOTICE",
+    "logName": "projects/acme-prod/logs/custom-log"
+  }
+]
