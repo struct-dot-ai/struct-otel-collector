@@ -48,6 +48,7 @@ from harness import (
 # purpose, with its docs.
 EXPECTED_PRESETS = [
     "clickhouse",
+    "datadog-copy",
     "docker",
     "hosts",
     "kafka",
@@ -66,6 +67,9 @@ EXPECTED_PRESETS = [
 
 EXPORTER = "otlp_http/struct"
 SHARED_PROCESSORS = {"memory_limiter", "resource_detection/struct"}
+# Presets whose data describes other machines, never the one the collector runs on, so the
+# collector's own host and cloud identity must not be added to it.
+WITHOUT_RESOURCE_DETECTION = {"datadog-copy"}
 
 
 def base_config() -> dict:
@@ -171,7 +175,8 @@ def test_presets_only_add_their_own_components() -> None:
             seen[key] = f"{name}.yaml"
             assert pipeline["exporters"] == [EXPORTER], f"{name}: {pipeline_name}"
             assert pipeline["processors"][0] == "memory_limiter", f"{name}: {pipeline_name}"
-            assert "resource_detection/struct" in pipeline["processors"], f"{name}: {pipeline_name}"
+            detects = "resource_detection/struct" in pipeline["processors"]
+            assert detects != (name in WITHOUT_RESOURCE_DETECTION), f"{name}: {pipeline_name}"
             assert set(pipeline["receivers"]) <= own_receivers, f"{name}: {pipeline_name} uses another file's receiver"
             assert set(pipeline["processors"]) <= own_processors | SHARED_PROCESSORS, (
                 f"{name}: {pipeline_name} uses a processor it does not define"
@@ -207,6 +212,14 @@ def test_the_otlp_preset_listens_on_this_machine_only_by_default() -> None:
     assert protocols["grpc"]["endpoint"] == "${env:STRUCT_OTLP_GRPC_ENDPOINT:-127.0.0.1:4317}"
     assert protocols["http"]["endpoint"] == "${env:STRUCT_OTLP_HTTP_ENDPOINT:-127.0.0.1:4318}"
     assert "otlp" not in load_yaml(CHART_DIR / "values.yaml")["cluster"]["presets"]
+
+
+def test_the_datadog_copy_preset_listens_on_this_machine_only_by_default() -> None:
+    """Its receiver takes any API key: whoever reaches the port writes into the workspace. The
+    port is not the Agent's own 8126, so the Agent and the collector fit on one host."""
+    receiver = preset_config("datadog-copy")["receivers"]["datadog/agent-copy"]
+    assert receiver["endpoint"] == "${env:STRUCT_DATADOG_ENDPOINT:-127.0.0.1:8226}"
+    assert "datadog-copy" not in load_yaml(CHART_DIR / "values.yaml")["cluster"]["presets"]
 
 
 def test_every_setting_is_documented_in_its_files_header() -> None:
@@ -378,6 +391,7 @@ TESTS = [
     test_presets_only_add_their_own_components,
     test_every_series_gets_a_service_name,
     test_the_otlp_preset_listens_on_this_machine_only_by_default,
+    test_the_datadog_copy_preset_listens_on_this_machine_only_by_default,
     test_every_setting_is_documented_in_its_files_header,
     test_base_config_validates,
     test_each_preset_validates_alone,

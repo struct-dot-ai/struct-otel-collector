@@ -1,7 +1,7 @@
 # The Struct Collector image: the upstream OpenTelemetry Collector (contrib)
 # release with Struct's config baked in. No code of our own. The tests check
 # that this file, the install script and the chart name the same upstream release.
-FROM otel/opentelemetry-collector-contrib:0.165.0
+FROM otel/opentelemetry-collector-contrib:0.166.0
 
 COPY config/ /etc/struct-otel-collector/
 # The upstream image has no shell, so the state directory is created by copying

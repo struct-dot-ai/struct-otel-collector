@@ -1,0 +1,118 @@
+# Preset: receive the copy of traces, logs and metrics that a Datadog Agent
+# sends through its "additional endpoints" settings, and pass it on to Struct
+# as OpenTelemetry. Applications keep their Datadog libraries and the Agent
+# keeps sending to Datadog unchanged; it sends each payload once more, here.
+# The README lists the Agent settings, for a host or Kubernetes Agent and for
+# serverless-init.
+#
+# Needs a Datadog Agent 7.8x or later (traces arrive in the format the receiver
+# decodes from upstream 0.166.0). Struct receives what the Agent keeps: traces
+# the Agent samples out reach neither Datadog nor Struct.
+#
+# What changes shape on the way, and what is left out:
+# - Spans keep their trace, span and parent IDs (128-bit trace IDs included),
+#   timing, error status, tags and resource (as dd.span.Resource). The span
+#   name is Datadog's operation name.
+# - Logs: a JSON log line is parsed into the body and attributes. This preset
+#   also reads the shape pino and bunyan write (msg, a numeric level and a
+#   nested dd object with the trace and span IDs), which the receiver alone
+#   leaves as raw JSON with no trace link.
+# - Metrics: DogStatsD counts arrive as delta sums with the attribute
+#   datadog.metric.as_type=rate; gauges, sets and histogram aggregates
+#   (.avg, .max, .median, .95percentile, .count) as gauges or delta sums;
+#   distributions as delta exponential histograms. Tags become attributes;
+#   env, service, version and a few other known tags become resource attributes.
+# - Left out by default: the Agent's own telemetry (datadog.*) and its built-in
+#   host checks (system.*, ntp.*), about 200 metric names from each Agent;
+#   STRUCT_DATADOG_AGENT_METRICS=keep keeps them. Always left out: APM stats,
+#   which the receiver packs into one opaque metric (dd.internal.stats.payload)
+#   that only a Datadog exporter reads, and the empty check the Agent sends once
+#   at startup. Metrics from other Agent integrations (docker.*, kubernetes.*,
+#   postgresql.* and so on) pass through.
+#
+# No resource detection: the data describes the Agent's hosts and services, not
+# the machine this collector runs on.
+#
+# The receiver has no authentication and accepts whatever API key the Agent
+# sends: whoever can reach its port can write into the workspace. So it listens
+# on this machine only, by default. Open it to other machines (0.0.0.0:8226)
+# only on a network you trust, such as a Kubernetes Service inside the cluster.
+# The port is not the Agent's own 8126, so both can run on one host.
+#
+# Settings:
+#   STRUCT_DATADOG_ENDPOINT        default 127.0.0.1:8226
+#   STRUCT_DATADOG_AGENT_METRICS   default drop; keep sends the Agent's own
+#                                  datadog.*, system.* and ntp.* metrics too
+#   STRUCT_DATADOG_SERVICE_NAME    default unknown_service; only for what arrives
+#                                  without a service (metrics without a service tag)
+
+receivers:
+  datadog/agent-copy:
+    endpoint: ${env:STRUCT_DATADOG_ENDPOINT:-127.0.0.1:8226}
+    read_timeout: 60s
+
+processors:
+  filter/datadog-copy:
+    error_mode: ignore
+    metrics:
+      metric:
+        - metric.name == "dd.internal.stats.payload"
+        - metric.name == "test" and resource.attributes["host.name"] == nil
+        - '"${env:STRUCT_DATADOG_AGENT_METRICS:-drop}" != "keep" and IsMatch(metric.name, "^(datadog|system|ntp|n_o_i_n_d_e_x)[.]")'
+  transform/datadog-copy-metrics:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          # The receiver adds the Datadog source type name, empty for DogStatsD.
+          - delete_key(resource.attributes, "source") where resource.attributes["source"] == ""
+  transform/datadog-copy-logs:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          # pino, bunyan, zap and logrus write the text under msg.
+          - set(log.body, log.attributes["msg"]) where IsString(log.attributes["msg"]) and IsString(log.body) and IsMatch(log.body, "^\\s*[{]")
+          - delete_key(log.attributes, "msg") where IsString(log.attributes["msg"]) and log.body == log.attributes["msg"]
+          # pino and bunyan levels are numbers: 10 trace, 20 debug, 30 info, 40 warn, 50 error, 60 fatal.
+          - set(log.severity_number, SEVERITY_NUMBER_TRACE) where log.severity_text == "10"
+          - set(log.severity_text, "trace") where log.severity_text == "10"
+          - set(log.severity_number, SEVERITY_NUMBER_DEBUG) where log.severity_text == "20"
+          - set(log.severity_text, "debug") where log.severity_text == "20"
+          - set(log.severity_number, SEVERITY_NUMBER_INFO) where log.severity_text == "30"
+          - set(log.severity_text, "info") where log.severity_text == "30"
+          - set(log.severity_number, SEVERITY_NUMBER_WARN) where log.severity_text == "40"
+          - set(log.severity_text, "warn") where log.severity_text == "40"
+          - set(log.severity_number, SEVERITY_NUMBER_ERROR) where log.severity_text == "50"
+          - set(log.severity_text, "error") where log.severity_text == "50"
+          - set(log.severity_number, SEVERITY_NUMBER_FATAL) where log.severity_text == "60"
+          - set(log.severity_text, "fatal") where log.severity_text == "60"
+          # dd-trace for Node.js nests the IDs: dd.trace_id (128-bit, hex) and
+          # dd.span_id (decimal). The receiver reads only the flat dd.trace_id key.
+          - set(log.trace_id.string, log.attributes["dd"]["trace_id"]) where IsMap(log.attributes["dd"]) and IsMatch(log.attributes["dd"]["trace_id"], "^[0-9a-f]{32}$")
+          - set(log.span_id, SpanID(ParseInt(log.attributes["dd"]["span_id"], 10))) where IsMap(log.attributes["dd"]) and IsMatch(log.attributes["dd"]["span_id"], "^[0-9]{1,19}$") and log.trace_id.string == log.attributes["dd"]["trace_id"]
+          # env and version go on the resource, as the receiver does with the flat
+          # keys; service is already there, from the Agent's log configuration.
+          - set(resource.attributes["deployment.environment.name"], log.attributes["dd"]["env"]) where IsMap(log.attributes["dd"]) and IsString(log.attributes["dd"]["env"]) and resource.attributes["deployment.environment.name"] == nil
+          - set(resource.attributes["service.version"], log.attributes["dd"]["version"]) where IsMap(log.attributes["dd"]) and IsString(log.attributes["dd"]["version"]) and resource.attributes["service.version"] == nil
+          - delete_key(log.attributes, "dd") where IsMap(log.attributes["dd"])
+  resource/datadog-copy:
+    attributes:
+      - key: service.name
+        value: ${env:STRUCT_DATADOG_SERVICE_NAME:-unknown_service}
+        action: insert
+
+service:
+  pipelines:
+    traces/datadog-copy:
+      receivers: [datadog/agent-copy]
+      processors: [memory_limiter, resource/datadog-copy]
+      exporters: [otlp_http/struct]
+    metrics/datadog-copy:
+      receivers: [datadog/agent-copy]
+      processors: [memory_limiter, filter/datadog-copy, transform/datadog-copy-metrics, resource/datadog-copy]
+      exporters: [otlp_http/struct]
+    logs/datadog-copy:
+      receivers: [datadog/agent-copy]
+      processors: [memory_limiter, transform/datadog-copy-logs, resource/datadog-copy]
+      exporters: [otlp_http/struct]
