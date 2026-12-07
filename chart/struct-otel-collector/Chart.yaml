@@ -10,9 +10,9 @@ type: application
 # chart and the installer are published under it, from a tag that names it
 # (scripts/release.py has the rules). Helm reads it as a pre-release, so an
 # install names it with --version.
-version: 0.165.0-1
+version: 0.166.0-1
 # The image the chart deploys by default: the same release. The package's tests
 # check its upstream part against the Dockerfile and the install script.
-appVersion: "0.165.0-1"
+appVersion: "0.166.0-1"
 sources:
   - https://github.com/struct-dot-ai/struct-otel-collector

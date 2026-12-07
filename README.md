@@ -5,8 +5,8 @@ environment to [Struct](https://struct.ai). It is the upstream
 [OpenTelemetry Collector (contrib)](https://github.com/open-telemetry/opentelemetry-collector-contrib)
 with Struct's configuration: a base config that sends to Struct ingest, and presets
 you add for what you run (hosts, Kubernetes, Docker, Postgres, MySQL, Redis, MongoDB,
-Kafka, Redpanda, Temporal, NGINX, ClickHouse, any Prometheus endpoint, and OTLP from
-your own applications).
+Kafka, Redpanda, Temporal, NGINX, ClickHouse, any Prometheus endpoint, OTLP from
+your own applications, and a copy of what a Datadog Agent sends).
 
 Each release publishes three things under one version, `<upstream>-<n>`: the
 upstream collector release it wraps, then Struct's revision of it.
@@ -73,6 +73,183 @@ docker run -e STRUCT_INGEST_KEY structai/struct-otel-collector:<version> \
 Each preset is one more `--config` argument. If Docker Hub's limits on anonymous pulls
 get in the way, use `ghcr.io/struct-dot-ai/struct-otel-collector:<version>`, the same
 image.
+
+## Copy from a Datadog Agent (`datadog-copy`)
+
+For services that already send to Datadog. The Datadog Agent can send each payload it
+sends to Datadog once more, unchanged, to a second address: its "additional endpoints"
+settings. The `datadog-copy` preset makes the Struct Collector that second address. It
+turns the Agent's traces, logs and metrics into OpenTelemetry and sends them to Struct
+with the collector's ingest key. The applications, their Datadog libraries and what the
+Agent sends to Datadog stay as they are.
+
+Run the collector near the Agent, not across the internet: it answers the Agent at once
+and holds data on disk while Struct ingest cannot be reached. An address that accepts
+the Agent's connection and then never answers makes the Agent drop data it sends to
+Datadog as well.
+
+It needs Datadog Agent 7.8x or later and this collector from upstream 0.166.0: the
+Agent's newer trace format arrives as zero spans on older collectors. Datadog documents
+additional endpoints for sending to several Datadog organisations; sending to another
+address works, but Datadog does not promise to keep it working.
+
+### 1. Run the collector
+
+The preset listens on `127.0.0.1:8226` (`STRUCT_DATADOG_ENDPOINT`), so it is reachable
+from the same machine or pod only. Port 8226, not the Agent's own 8126, so both fit on
+one host. The receiver accepts any API key: open it to other machines (`0.0.0.0:8226`)
+only on a network you trust.
+
+On a Linux host that runs the Agent:
+
+```bash
+curl -fsSL https://struct.ai/install/collector.sh \
+  | sudo --preserve-env=STRUCT_INGEST_KEY bash -s -- --presets datadog-copy --environment production
+```
+
+With Docker, next to an Agent container on the same Docker network:
+
+```bash
+docker run -d --name struct-collector --network <agent-network> -e STRUCT_INGEST_KEY \
+  -e STRUCT_DATADOG_ENDPOINT=0.0.0.0:8226 structai/struct-otel-collector:<version> \
+  --config=/etc/struct-otel-collector/config.yaml \
+  --config=/etc/struct-otel-collector/presets/datadog-copy.yaml
+```
+
+In Kubernetes, run it as its own Deployment with a Service in front, in the namespace that
+holds the ingest key Secret (the Helm chart above creates `struct-otel-collector` with the key
+under `ingest-key`):
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: struct-datadog-copy
+  namespace: struct
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: struct-datadog-copy}
+  template:
+    metadata:
+      labels: {app: struct-datadog-copy}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: collector
+          image: docker.io/structai/struct-otel-collector:<version>
+          args:
+            - --config=/etc/struct-otel-collector/config.yaml
+            - --config=/etc/struct-otel-collector/presets/datadog-copy.yaml
+          env:
+            - name: STRUCT_INGEST_KEY
+              valueFrom: {secretKeyRef: {name: struct-otel-collector, key: ingest-key}}
+            - name: STRUCT_DATADOG_ENDPOINT
+              value: 0.0.0.0:8226
+            - name: STRUCT_COLLECTOR_RESOURCE_DETECTORS
+              value: "[env]"
+          ports:
+            - {name: datadog, containerPort: 8226}
+            - {name: health, containerPort: 13133}
+          readinessProbe: {httpGet: {path: /, port: health}}
+          resources:
+            requests: {cpu: 100m, memory: 200Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/struct-otel-collector}
+      volumes:
+        - {name: state, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: struct-datadog-copy
+  namespace: struct
+spec:
+  selector: {app: struct-datadog-copy}
+  ports:
+    - {name: datadog, port: 8226, targetPort: datadog}
+```
+
+The Agents then send to `struct-datadog-copy.struct.svc.cluster.local:8226`.
+
+On Cloud Run, add the collector as a second container (a sidecar) in the same service.
+Containers in one Cloud Run instance share one network, so the default `127.0.0.1:8226`
+works. Make the application container depend on the collector so the collector starts first.
+
+### 2. Point the Agent at it
+
+Set these on the Agent, with the collector's address in place of `<collector>`: `127.0.0.1`
+when both run on one machine. Write `127.0.0.1`, not `localhost`: the Agent can resolve
+`localhost` to the IPv6 address `::1`, where the collector does not listen. The API key
+in them is required by the Agent but not checked by the collector, which sends to Struct
+with its own ingest key: any non-empty value works, and the ingest key does not need to be
+on the Agent.
+
+A host or Kubernetes Agent (environment of the Agent's containers, for example `datadog.env`
+in Datadog's Helm chart, or `DD_` variables in the Agent's systemd environment):
+
+```bash
+DD_APM_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'     # traces
+DD_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'         # metrics
+DD_LOGS_CONFIG_FORCE_USE_HTTP=true                                        # logs over HTTP, never TCP
+DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "<collector>", "Port": 8226, "use_ssl": false, "is_reliable": false}]'   # logs
+```
+
+The same in `datadog.yaml`:
+
+```yaml
+additional_endpoints:
+  "http://<collector>:8226": ["struct"]
+apm_config:
+  additional_endpoints:
+    "http://<collector>:8226": ["struct"]
+logs_config:
+  force_use_http: true
+  additional_endpoints:
+    - {api_key: struct, Host: <collector>, Port: 8226, use_ssl: false, is_reliable: false}
+```
+
+`force_use_http` keeps logs on HTTP: without it the Agent can fall back to TCP, a form the
+collector cannot read. `is_reliable: false` makes the copy best effort: the Agent
+drops a copy it cannot deliver rather than retrying it.
+
+serverless-init (Cloud Run), in the application container's environment, with the collector
+as a sidecar:
+
+```bash
+DD_APM_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
+DD_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
+DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "127.0.0.1", "Port": 8226, "use_ssl": false, "is_reliable": true}]'
+```
+
+Here the log copy is `is_reliable: true`, unlike on a full Agent. serverless-init 1.12.1
+with an `is_reliable: false` log copy delivered only part of the log lines, to Datadog as
+well as to the copy (in a test of 6,001 lines, Datadog received 3,752 to 4,761 of them,
+whether the copy went to this collector or to a second Datadog intake); with
+`is_reliable: true` both received all 6,001. serverless-init sends synchronously, so a copy
+that is slow or refuses makes it lose Datadog data too: that is why the collector runs
+beside it rather than across the internet. serverless-init always sends logs over HTTP, so
+it needs no `force_use_http`.
+
+The Agent sends host metadata to `/intake/`, which the collector does not accept. The Agent
+logs `405 Method Not Allowed ... /intake/` now and then and retries; nothing else is
+affected.
+
+### What arrives in Struct
+
+Struct receives what the Agent keeps after sampling, the same as Datadog.
+
+| Datadog | In Struct |
+|---|---|
+| Spans | One span each, with the same trace ID (128-bit), span ID and parent, timing, error status (as `ERROR`, with `error.message`, `error.type` and `error.stack` attributes) and tags. The span name is Datadog's operation name; the resource is the attribute `dd.span.Resource`. `env` and `version` become `deployment.environment.name` and `service.version`. The span type (`web`, `sql`) is not kept; `web` gives kind server. A span whose service differs from its parent's is filed under the base service, with its own as the span attribute `service.name` (ddtrace for Python); with dd-trace for Node.js its own service is lost |
+| JSON log lines | The message becomes the body, the other fields attributes, the level the severity, and `dd.trace_id`/`dd.span_id` the trace link. The preset also reads pino and bunyan lines (`msg`, a numeric `level`, a nested `dd` object). Datadog's log pipelines (parsers, remappers) do not run |
+| DogStatsD count | A delta sum per 10-second interval, not marked monotonic, with the attribute `datadog.metric.as_type=rate`; its values add up to the count |
+| Gauge, set | A gauge; a set is the number of distinct values in the interval |
+| Histogram | Gauges `.avg`, `.median`, `.max`, `.95percentile` and a delta sum `.count`, as the Agent computes them |
+| Distribution | A delta exponential histogram with the count, sum, minimum and maximum |
+| Tags | Attributes. `env`, `service`, `version`, `host` and some others (such as `region` to `cloud.region`) become resource attributes |
+| The Agent's own metrics | Left out by default: `datadog.*` (the Agent's telemetry) and `system.*`, `ntp.*` (its built-in host checks), about 200 names. `STRUCT_DATADOG_AGENT_METRICS=keep` sends them. Metrics from other Agent integrations pass through |
 
 ## What is in this repository
 

@@ -117,7 +117,7 @@ class PackageVersionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.package = Path(temp.name) / "struct-otel-collector"
         copy_package(self.package)
-        set_chart_version(self.package, "0.165.0-1")
+        set_chart_version(self.package, "0.166.0-1")
 
     def test_the_committed_package_names_one_release_and_the_reader_agrees_with_yaml(self):
         found = package.read_package(PACKAGE_DIR)
@@ -138,21 +138,21 @@ class PackageVersionTests(unittest.TestCase):
             path.write_text(re.sub(pattern, replacement, original, count=1, flags=re.MULTILINE))
             return lambda: path.write_text(original)
 
-        self.assertEqual(package.check_package(package.read_package(self.package)), ("0.165.0-1", "0.165.0"))
+        self.assertEqual(package.check_package(package.read_package(self.package)), ("0.166.0-1", "0.166.0"))
         chart = "chart/struct-otel-collector/Chart.yaml"
         for name, pattern, replacement in (
-            (chart, r"^appVersion: .*$", 'appVersion: "0.165.0"'),
-            (chart, r"^appVersion: .*$", 'appVersion: "0.165.0-2"'),
-            (chart, r"^version: .*$", "version: 0.165.0"),
-            (chart, r"^version: .*$", "version: 0.165.0-0"),
-            (chart, r"^version: .*$", "version: 0.165.0-01"),
-            (chart, r"^version: .*$", "version: v0.165.0-1"),
-            (chart, r"^version: .*$", "version: 0.165.0-1-rc1"),
-            (chart, r"^version: .*$", "version: 0.165-1"),
-            (chart, r"^version: .*$", "version: 00.165.0-1"),
+            (chart, r"^appVersion: .*$", 'appVersion: "0.166.0"'),
+            (chart, r"^appVersion: .*$", 'appVersion: "0.166.0-2"'),
+            (chart, r"^version: .*$", "version: 0.166.0"),
+            (chart, r"^version: .*$", "version: 0.166.0-0"),
+            (chart, r"^version: .*$", "version: 0.166.0-01"),
+            (chart, r"^version: .*$", "version: v0.166.0-1"),
+            (chart, r"^version: .*$", "version: 0.166.0-1-rc1"),
+            (chart, r"^version: .*$", "version: 0.166-1"),
+            (chart, r"^version: .*$", "version: 00.166.0-1"),
             (chart, r"^name: .*$", "name: another-chart"),
-            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0"),
-            ("install/install.sh", r'^UPSTREAM_VERSION=".*"$', 'UPSTREAM_VERSION="0.166.0"'),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0"),
+            ("install/install.sh", r'^UPSTREAM_VERSION=".*"$', 'UPSTREAM_VERSION="0.167.0"'),
             ("chart/struct-otel-collector/values.yaml", r"^  repository: .*$", "  repository: struct-otel-collector"),
         ):
             restore = edit(name, pattern, replacement)
@@ -160,8 +160,8 @@ class PackageVersionTests(unittest.TestCase):
                 package.check_package(package.read_package(self.package))
             restore()
         # The next revision moves version and appVersion together.
-        set_chart_version(self.package, "0.165.0-12")
-        self.assertEqual(package.check_package(package.read_package(self.package)), ("0.165.0-12", "0.165.0"))
+        set_chart_version(self.package, "0.166.0-12")
+        self.assertEqual(package.check_package(package.read_package(self.package)), ("0.166.0-12", "0.166.0"))
 
     def test_the_reader_handles_quotes_comments_and_nested_keys_like_yaml(self):
         text = (
@@ -181,14 +181,14 @@ class PackageVersionTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     """The plan job: a tag v<version> for the committed version, on main, and only a new, newest version."""
 
-    TAG = "v0.165.0-2"
+    TAG = "v0.166.0-2"
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "struct-otel-collector"
         copy_package(self.root)
-        set_chart_version(self.root, "0.165.0-2")
+        set_chart_version(self.root, "0.166.0-2")
         run_git(self.root, "init", "-q")
         run_git(self.root, "add", "-A")
         run_git(self.root, "commit", "-q", "-m", "package")
@@ -206,18 +206,18 @@ class PlanTests(unittest.TestCase):
 
     def test_only_a_tag_for_the_committed_version_on_main_plans_a_release(self):
         self.assertEqual(package.REPOSITORY, "struct-dot-ai/struct-otel-collector")
-        self.assertEqual(self.plan(), {"tag": self.TAG, "version": "0.165.0-2", "upstream": "0.165.0", "source_sha": self.sha})
+        self.assertEqual(self.plan(), {"tag": self.TAG, "version": "0.166.0-2", "upstream": "0.166.0", "source_sha": self.sha})
         for changes in (
             {"GITHUB_EVENT_NAME": "workflow_dispatch"},
             {"GITHUB_EVENT_NAME": "release"},
             {"GITHUB_REPOSITORY": "someone/struct-otel-collector"},
             {"GITHUB_REF": "refs/heads/main"},
-            {"GITHUB_REF": "refs/tags/v0.165.0-1"},
-            {"GITHUB_REF": "refs/tags/v0.165.0-3"},
-            {"GITHUB_REF": "refs/tags/v0.165.0"},
-            {"GITHUB_REF": "refs/tags/0.165.0-2"},
-            {"GITHUB_REF": "refs/tags/struct-otel-collector-v0.165.0-2"},
-            {"GITHUB_REF": "refs/tags/v0.165.0-2\nversion=9.9.9-9"},
+            {"GITHUB_REF": "refs/tags/v0.166.0-1"},
+            {"GITHUB_REF": "refs/tags/v0.166.0-3"},
+            {"GITHUB_REF": "refs/tags/v0.166.0"},
+            {"GITHUB_REF": "refs/tags/0.166.0-2"},
+            {"GITHUB_REF": "refs/tags/struct-otel-collector-v0.166.0-2"},
+            {"GITHUB_REF": "refs/tags/v0.166.0-2\nversion=9.9.9-9"},
             {"GITHUB_SHA": "b" * 40},
         ):
             with self.subTest(changes=changes), self.assertRaises(package.ReleaseError):
@@ -231,18 +231,18 @@ class PlanTests(unittest.TestCase):
 
     def test_a_released_version_is_refused_and_a_release_must_be_the_newest(self):
         with self.assertRaisesRegex(package.ReleaseError, "already released"):
-            self.plan(["v0.165.0-1", "v0.165.0-2"])
-        for newer in ("v0.165.0-3", "v0.166.0-1", "v1.0.0-1"):
+            self.plan(["v0.166.0-1", "v0.166.0-2"])
+        for newer in ("v0.166.0-3", "v0.167.0-1", "v1.0.0-1"):
             with self.subTest(newer=newer), self.assertRaisesRegex(package.ReleaseError, "must be newer"):
-                self.plan(["v0.165.0-1", newer])
+                self.plan(["v0.166.0-1", newer])
         # Older releases, and tags that are not releases of this scheme, are no obstacle.
-        self.assertEqual(self.plan(["v0.164.0-9", "v0.165.0-1", "notes", "v2026-11-17.1", "0.165.0-2"])["version"], "0.165.0-2")
+        self.assertEqual(self.plan(["v0.164.0-9", "v0.166.0-1", "notes", "v2026-11-17.1", "0.166.0-2"])["version"], "0.166.0-2")
         # Revisions compare as numbers, not as text.
-        set_chart_version(self.root, "0.165.0-10")
-        self.assertEqual(self.plan(["v0.165.0-9"], GITHUB_REF="refs/tags/v0.165.0-10")["version"], "0.165.0-10")
-        set_chart_version(self.root, "0.165.0-9")
+        set_chart_version(self.root, "0.166.0-10")
+        self.assertEqual(self.plan(["v0.166.0-9"], GITHUB_REF="refs/tags/v0.166.0-10")["version"], "0.166.0-10")
+        set_chart_version(self.root, "0.166.0-9")
         with self.assertRaisesRegex(package.ReleaseError, "must be newer"):
-            self.plan(["v0.165.0-10"], GITHUB_REF="refs/tags/v0.165.0-9")
+            self.plan(["v0.166.0-10"], GITHUB_REF="refs/tags/v0.166.0-9")
 
     def test_an_unreadable_release_list_refuses_to_guess(self):
         with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "HTTP 404")) as run:
@@ -254,7 +254,7 @@ class PlanTests(unittest.TestCase):
 class PublicCheckTests(unittest.TestCase):
     """After pushing, the image is checked under each of its names as a customer pulls it: without signing in."""
 
-    VERSION = "0.165.0-2"
+    VERSION = "0.166.0-2"
 
     def setUp(self):
         self.calls = []
@@ -341,7 +341,7 @@ class PublicCheckTests(unittest.TestCase):
 class ChartRepositoryTests(unittest.TestCase):
     """The chart repository is the gh-pages branch, served by GitHub Pages; customers `helm repo add` it."""
 
-    VERSION = "0.165.0-2"
+    VERSION = "0.166.0-2"
 
     def package_for(self, version, repository=None):
         chart = (CHART_DIR / "Chart.yaml").read_text()
@@ -365,31 +365,31 @@ class ChartRepositoryTests(unittest.TestCase):
         return lambda url, headers: (200, {}, files[url]) if url in files else (404, {}, b"")
 
     def test_the_index_lists_every_package_on_the_branch_newest_first_and_is_the_same_when_written_again(self):
-        directory = self.pages(["0.161.0-1", self.VERSION, "0.165.0-1"])
+        directory = self.pages(["0.161.0-1", self.VERSION, "0.166.0-1"])
         index = package.chart_index(directory)
         self.assertEqual(index, package.chart_index(directory))
         loaded = yaml.safe_load(index)  # Helm reads index.yaml as YAML; JSON is YAML.
         self.assertEqual(loaded["apiVersion"], "v1")
         entries = loaded["entries"]["struct-otel-collector"]
-        self.assertEqual([entry["version"] for entry in entries], [self.VERSION, "0.165.0-1", "0.161.0-1"])
+        self.assertEqual([entry["version"] for entry in entries], [self.VERSION, "0.166.0-1", "0.161.0-1"])
         first = entries[0]
         self.assertEqual(first["urls"], [f"{package.CHART_REPOSITORY}/struct-otel-collector-{self.VERSION}.tgz"])
         self.assertEqual(first["digest"], hashlib.sha256((directory / f"struct-otel-collector-{self.VERSION}.tgz").read_bytes()).hexdigest())
         self.assertEqual((first["name"], first["appVersion"], first["apiVersion"]), ("struct-otel-collector", self.VERSION, "v2"))
 
     def test_a_package_not_named_for_its_version_is_refused(self):
-        directory = self.pages([self.VERSION], **{self.VERSION: self.package_for("0.165.0-3")})
+        directory = self.pages([self.VERSION], **{self.VERSION: self.package_for("0.166.0-3")})
         with self.assertRaisesRegex(package.ReleaseError, "named for its version"):
             package.chart_index(directory)
 
     def test_the_published_chart_is_listed_matches_its_digest_and_deploys_the_docker_hub_image(self):
-        directory = self.pages(["0.165.0-1", self.VERSION])
+        directory = self.pages(["0.166.0-1", self.VERSION])
         digest = package.check_chart(self.VERSION, fetch=self.served(directory), sleep=lambda seconds: None)
         self.assertEqual(digest, hashlib.sha256((directory / f"struct-otel-collector-{self.VERSION}.tgz").read_bytes()).hexdigest())
 
     def test_an_unlisted_tampered_or_wrong_chart_is_refused(self):
         waits = []
-        directory = self.pages(["0.165.0-1"])
+        directory = self.pages(["0.166.0-1"])
         with self.assertRaisesRegex(package.ReleaseError, "does not list"):
             package.check_chart(self.VERSION, fetch=self.served(directory), sleep=waits.append, attempts=3)
         self.assertEqual(waits, [30, 30])
@@ -502,7 +502,7 @@ class ContentsTests(unittest.TestCase):
 class InstallerCheckTests(unittest.TestCase):
     """After the release: the installer anyone downloads is the one this run built, with its checksum."""
 
-    VERSION = "0.165.0-2"
+    VERSION = "0.166.0-2"
 
     def setUp(self):
         self.built = b"#!/usr/bin/env bash\necho installer\n"

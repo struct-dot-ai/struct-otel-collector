@@ -28,6 +28,11 @@ What is checked:
    collector reach ingest with the ingest key, keeping the application's own
    service name, host and environment. Each resource is judged on its own
    entry: one request can also carry the collector's own metrics.
+7. With the datadog-copy preset, the requests a Datadog Agent 7.86.0 sent to its
+   additional endpoint (recorded in tests/fixtures/, from a Node.js service with
+   dd-trace, pino and DogStatsD) reach ingest as OTLP: the spans and logs with
+   their 128-bit trace ID, pino's message and span link, and the DogStatsD metrics.
+   The Agent's own metrics and the APM stats stay out, unless asked for.
 
 Requires Docker. Takes a couple of minutes: the collector scrapes its own
 metrics once a minute.
@@ -53,6 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from harness import (
     BASE_CONFIG_ARG,
     INGEST_MAX_BODY_BYTES,
+    PACKAGE_DIR,
     RUN_ID,
     build_image,
     clickhouse_kept,
@@ -806,6 +812,90 @@ def test_applications_send_through_the_collector_with_the_otlp_preset() -> None:
         stop_collector()
 
 
+# Recorded from a Datadog Agent 7.86.0 sending to its additional endpoint: ten iterations of a
+# Node.js service (dd-trace 6.27.0, pino 10.4.0, hot-shots) making two spans, two pino log lines
+# and one DogStatsD point of each type. /intake/ (which the receiver refuses) and /api/v1/metadata
+# are left out. What the service wrote first: this trace and span, in its first log line.
+DATADOG_AGENT_COPY = PACKAGE_DIR / "tests" / "fixtures" / "datadog-agent-7.86.0-copy.jsonl"
+DATADOG_TRACE_ID = bytes.fromhex("6b14aeb3000000007836a6e12d9c7542")
+DATADOG_SPAN_ID = (8662294419356808514).to_bytes(8, "big")
+
+
+def test_a_datadog_agents_copy_reaches_ingest_with_the_datadog_copy_preset() -> None:
+    """The Agent's traces, logs and DogStatsD metrics arrive as OTLP with the ingest key; the
+    Agent's own metrics and the APM stats do not, and STRUCT_DATADOG_AGENT_METRICS=keep sends the
+    former. The receiver takes the Agent's key as it comes: the requests carry an arbitrary one."""
+    gateway = network_gateway()
+    requests = [json.loads(line) for line in DATADOG_AGENT_COPY.read_text().splitlines()]
+    custom = [b"lab.orders.processed", b"lab.queue.depth", b"lab.order.amount.avg", b"lab.order.latency_ms",
+              b"lab.users.unique"]
+    agent_own = [b"datadog.agent.running", b"datadog.trace_agent.", b"system.cpu.user", b"ntp.intake_offset"]
+
+    def run(agent_metrics: str | None, expected_metrics: list[bytes]) -> list[Received]:
+        ingest = IngestStandIn(gateway)
+        env = {"STRUCT_INGEST_URL": ingest.url, "STRUCT_INGEST_KEY": INGEST_KEY, "STRUCT_DATADOG_ENDPOINT": "0.0.0.0:8226"}
+        if agent_metrics:
+            env["STRUCT_DATADOG_AGENT_METRICS"] = agent_metrics
+        try:
+            # The preset listens on loopback by default; the test reaches it through a published port.
+            start_collector([BASE_CONFIG_ARG, preset_arg("datadog-copy")], env, "-p", "127.0.0.1::8226")
+            port = int(docker("port", COLLECTOR, "8226/tcp", check=True).stdout.strip().rsplit(":", 1)[1])
+
+            def post(recorded: dict) -> bool:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{recorded['path']}", data=base64.b64decode(recorded["body"]),
+                    headers={**recorded["headers"], "DD-API-KEY": "struct"},
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        return 200 <= response.status < 300
+                except urllib.error.HTTPError as error:
+                    raise AssertionError(f"{recorded['path']}: {error.code} {error.read()[:300]!r}") from None
+                except (urllib.error.URLError, ConnectionError, OSError):
+                    return False  # still starting
+
+            for recorded in requests:
+                wait_for(lambda recorded=recorded: post(recorded), timeout=60,
+                         what=f"the collector to accept {recorded['path']}", interval=0.5)
+
+            def arrived() -> bool:
+                seen = {path: b"".join(r.body for r in ingest.snapshot() if r.path == path)
+                        for path in ("/v1/traces", "/v1/logs", "/v1/metrics")}
+                return (DATADOG_TRACE_ID in seen["/v1/traces"] and DATADOG_TRACE_ID in seen["/v1/logs"]
+                        and all(name in seen["/v1/metrics"] for name in expected_metrics))
+            try:
+                wait_for(arrived, timeout=60, what="the Agent's traces, logs and metrics", interval=0.5)
+            except TimeoutError as error:
+                raise AssertionError(f"{error}\n{collector_logs()}") from None
+            return ingest.snapshot()
+        finally:
+            ingest.close()
+            stop_collector()
+
+    received = run(None, custom)
+    assert all(r.headers.get("x-struct-ingest-key") == INGEST_KEY for r in received)
+    body = {path: b"".join(r.body for r in received if r.path == path) for path in ("/v1/traces", "/v1/logs", "/v1/metrics")}
+    for name in (b"order.process", b"db.query"):
+        assert name in body["/v1/traces"], name
+    assert has_string_attribute(body["/v1/traces"], "service.name", "lab-node")
+    assert has_string_attribute(body["/v1/traces"], "dd.span.Resource", "POST /orders")
+    # pino's line: msg is the body, level 30 is info, and dd.span_id is the span the line was written in.
+    # LogRecord field 5, the body: an AnyValue holding the string.
+    assert b"\x2a\x12\x0a\x10processing order" in body["/v1/logs"], "pino's msg is not the body"
+    assert b'"msg":"processing order"' not in body["/v1/logs"], "pino's line arrived as raw JSON"
+    assert not has_string_attribute(body["/v1/logs"], "msg", "processing order"), "msg was left as an attribute"
+    assert DATADOG_SPAN_ID in body["/v1/logs"], "the log line lost its span"
+    # LogRecord field 3, the severity text.
+    assert b"\x1a\x04info" in body["/v1/logs"], "pino's numeric level did not become info"
+    for name in agent_own + [b"dd.internal.stats.payload"]:
+        assert name not in body["/v1/metrics"], f"{name!r} reached ingest"
+
+    kept = b"".join(r.body for r in run("keep", custom + agent_own) if r.path == "/v1/metrics")
+    for name in agent_own:
+        assert name in kept, f"{name!r} did not reach ingest with STRUCT_DATADOG_AGENT_METRICS=keep"
+    assert b"dd.internal.stats.payload" not in kept
+
+
 TESTS = [
     test_presets_reach_ingest_with_the_key_and_survive_refusals,
     test_the_kubernetes_presets_start_without_a_deprecation_warning,
@@ -815,6 +905,7 @@ TESTS = [
     test_a_full_queue_refuses_new_data_and_everything_it_accepted_arrives,
     test_one_record_larger_than_a_request_is_dropped_and_logged,
     test_applications_send_through_the_collector_with_the_otlp_preset,
+    test_a_datadog_agents_copy_reaches_ingest_with_the_datadog_copy_preset,
 ]
 
 
