@@ -93,8 +93,8 @@ for installer or preset changes is `tests/manual_install_live.py` or
   authorize job refuses it. The secrets are reachable only from a run the
   authorize job accepted.
 - **Nothing from the PR is executed.** The job checks out the base branch, reads
-  the PR as git objects, and installs or builds nothing. Codex loads
-  `AGENTS.md` from the base branch, never from the PR.
+  the PR as git objects, and installs or builds nothing. Codex loads its
+  instruction files and config from the base branch, never from the PR.
 - **Minimal tokens.** The default workflow token is read-only. The App's
   installation tokens are minted per run for this repository only, with
   `contents: read`, so the job cannot push. The read token and the first write
