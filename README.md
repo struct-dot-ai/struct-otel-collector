@@ -192,7 +192,7 @@ DD_APM_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'     # trac
 DD_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'         # metrics
 DD_LOGS_CONFIG_FORCE_USE_HTTP=true                                        # logs over HTTP, never TCP
 DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "<collector>", "Port": 8226, "use_ssl": false, "is_reliable": false}]'   # logs
-DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100                           # Datadog keeps every span if the collector stops answering
+DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100                           # protects Datadog's spans within the limits below
 ```
 
 The same in `datadog.yaml`:
@@ -215,27 +215,30 @@ logs_config:
 collector cannot read. `is_reliable: false` makes the copy best effort: the Agent
 drops a copy it cannot deliver rather than retrying it.
 
-`trace_writer.connection_limit` protects the spans the Agent sends to Datadog. The Agent's
-trace writer holds one waiting payload per destination and splits its connections (5 by
-default) between Datadog and the copy, so the copy gets 2. When the collector stops
+`trace_writer.connection_limit` protects the spans the Agent sends to Datadog, up to a limit.
+The Agent's trace writer holds one waiting payload per destination and splits its connections
+(5 by default) between Datadog and the copy, so the copy gets 2. When the collector stops
 answering (every replica gone or frozen), each send to it waits 10 seconds and is tried
 4 times. The copy's 2 connections fill up, the writer stops, and the Agent refuses new
 spans from the applications (`429 Too Many Requests`), so Datadog loses them too. With
-100, each destination gets 50 connections: a copy that never answers then takes up to
-50 waiting payloads while Datadog's payloads go out as usual. That covers an Agent
-sending up to about one trace payload a second (the Agent sends one every 5 seconds, or
-sooner each 3.2 MB). Each waiting payload stays in the Agent's memory until it is sent
-or dropped.
+100, each destination gets 50 connections, so the copy can hold up to 50 payloads waiting
+on a collector that never answers while Datadog's payloads go out as usual. Those 50 are a
+fixed capacity, not a guarantee: an Agent that produces trace payloads faster than the
+copy's sends time out can fill them, and the writer then stops as before. Each waiting
+payload also stays in the Agent's memory until it is sent or dropped.
 
-In a test on Kubernetes (k3s) with Agent 7.86 and two collector replicas, at 400 spans a
-second, the copy collector was killed, scaled to 0, frozen for 60 seconds and for
-5 minutes, slowed by 3 seconds, restarted with a rolling update, crashed in one replica and
-lost one pod. Without the setting, Datadog lost 6 to 11 percent of the spans sent in a run
-with a 60-second outage and 35 percent with a 5-minute outage. With it, Datadog received
-every span in every case, with no duplicates and no errors in the applications, for both
-`is_reliable` settings, and Datadog's logs and metrics stayed complete. The copy loses
-what is sent while the collector is down (64 percent of the spans in the 5-minute freeze),
-and can receive some spans, logs and metric points twice after an outage or a slowdown.
+The setting was tested on Kubernetes (k3s) with Agent 7.86, two collector replicas and
+applications sending 400 spans a second. The copy collector was killed, scaled to 0,
+frozen for 60 seconds and for 5 minutes, slowed by 3 seconds, restarted with a rolling
+update, crashed in one replica and lost one pod. Without the setting, Datadog lost 6 to
+11 percent of the spans sent in a run with a 60-second outage and 35 percent with a
+5-minute outage. With it, Datadog received every span in every case, with no duplicates
+and no errors in the applications, for both `is_reliable` settings; Datadog's logs and
+metrics stayed complete, and the trace-agent's memory peaked at 61 MiB. Higher span rates
+and larger payloads were not tested. The copy can lose what is sent while the collector is
+down (64 percent of the spans in the 5-minute freeze; none in the 60-second freeze, which
+the Agent's retries covered), and can receive some spans, logs and metric points twice
+after an outage or a slowdown.
 
 The Agent sends host metadata to `/intake/`, which the collector does not accept. The Agent
 logs `405 Method Not Allowed ... /intake/` now and then and retries; nothing else is
