@@ -173,9 +173,7 @@ spec:
 
 The Agents then send to `struct-datadog-copy.struct.svc.cluster.local:8226`.
 
-On Cloud Run, add the collector as a second container (a sidecar) in the same service.
-Containers in one Cloud Run instance share one network, so the default `127.0.0.1:8226`
-works. Make the application container depend on the collector so the collector starts first.
+Cloud Run (Datadog's serverless-init) is not supported yet.
 
 ### 2. Point the Agent at it
 
@@ -238,27 +236,6 @@ every span in every case, with no duplicates and no errors in the applications, 
 `is_reliable` settings, and Datadog's logs and metrics stayed complete. The copy loses
 what is sent while the collector is down (64 percent of the spans in the 5-minute freeze),
 and can receive some spans, logs and metric points twice after an outage or a slowdown.
-
-serverless-init (Cloud Run), in the application container's environment, with the collector
-as a sidecar:
-
-```bash
-DD_APM_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
-DD_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
-DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "127.0.0.1", "Port": 8226, "use_ssl": false, "is_reliable": true}]'
-DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100
-```
-
-Here the log copy is `is_reliable: true`, unlike on a full Agent. serverless-init 1.12.1
-with an `is_reliable: false` log copy delivered only part of the log lines, to Datadog as
-well as to the copy (in a test of 6,001 lines, Datadog received 3,752 to 4,761 of them,
-whether the copy went to this collector or to a second Datadog intake); with
-`is_reliable: true` both received all 6,001. serverless-init sends synchronously, so a copy
-that is slow or refuses makes it lose Datadog data too: that is why the collector runs
-beside it rather than across the internet. serverless-init always sends logs over HTTP, so
-it needs no `force_use_http`. In a local test of serverless-init 1.12.1 with the collector
-frozen for 60 seconds, the connection limit kept every span in Datadog (without it 7 percent
-were lost), but Datadog received 8,040 of the run's 36,000 spans twice.
 
 The Agent sends host metadata to `/intake/`, which the collector does not accept. The Agent
 logs `405 Method Not Allowed ... /intake/` now and then and retries; nothing else is
