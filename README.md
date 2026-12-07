@@ -227,10 +227,11 @@ fixed capacity, not a guarantee: an Agent that produces trace payloads faster th
 copy's sends time out can fill them, and the writer then stops as before. Each waiting
 payload also stays in the Agent's memory until it is sent or dropped.
 
-The setting was tested on Kubernetes (k3s) with Agent 7.86, two collector replicas and
-applications sending 400 spans a second. The copy collector was killed, scaled to 0,
-frozen for 60 seconds and for 5 minutes, slowed by 3 seconds, restarted with a rolling
-update, crashed in one replica and lost one pod. Without the setting, Datadog lost 6 to
+The setting was tested on Kubernetes (k3s) with Agent 7.86, two collector replicas,
+applications sending 400 spans a second and a stand-in for Datadog's intake that counted
+what arrived. The copy collector was killed, scaled to 0, frozen for 60 seconds and for
+5 minutes, slowed by 3 seconds, restarted with a rolling update, crashed in one replica and
+lost one pod. Without the setting, Datadog lost 6 to
 11 percent of the spans sent in a run with a 60-second outage and 35 percent with a
 5-minute outage. With it, Datadog received every span in every case, with no duplicates
 and no errors in the applications, for both `is_reliable` settings; Datadog's logs and
