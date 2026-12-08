@@ -2,8 +2,7 @@
 # sends through its "additional endpoints" settings, and pass it on to Struct
 # as OpenTelemetry. Applications keep their Datadog libraries and the Agent
 # keeps sending to Datadog unchanged; it sends each payload once more, here.
-# The README lists the Agent settings, for a host or Kubernetes Agent and for
-# serverless-init.
+# The README lists the Agent settings for a host or Kubernetes Agent.
 #
 # Needs a Datadog Agent 7.8x or later (traces arrive in the format the receiver
 # decodes from upstream 0.166.0). Struct receives what the Agent keeps: traces

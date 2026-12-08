@@ -166,7 +166,9 @@ def work_dir() -> Path:
 
 
 def remove_work_dir() -> None:
+    global _service_account_dir
     shutil.rmtree(Path.home() / ".cache" / "struct-otel-collector-tests" / RUN_ID, ignore_errors=True)
+    _service_account_dir = None
 
 
 _service_account_dir: Path | None = None

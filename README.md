@@ -84,9 +84,9 @@ with the collector's ingest key. The applications, their Datadog libraries and w
 Agent sends to Datadog stay as they are.
 
 Run the collector near the Agent, not across the internet: it answers the Agent at once
-and holds data on disk while Struct ingest cannot be reached. An address that accepts
-the Agent's connection and then never answers makes the Agent drop data it sends to
-Datadog as well.
+and holds data on disk while Struct ingest cannot be reached. Also set the Agent's trace
+connection limit as step 2 shows: without it, a collector that stops answering makes the
+Agent drop spans it sends to Datadog as well.
 
 It needs Datadog Agent 7.8x or later and this collector from upstream 0.166.0: the
 Agent's newer trace format arrives as zero spans on older collectors. Datadog documents
@@ -173,9 +173,7 @@ spec:
 
 The Agents then send to `struct-datadog-copy.struct.svc.cluster.local:8226`.
 
-On Cloud Run, add the collector as a second container (a sidecar) in the same service.
-Containers in one Cloud Run instance share one network, so the default `127.0.0.1:8226`
-works. Make the application container depend on the collector so the collector starts first.
+Cloud Run (Datadog's serverless-init) is not supported yet.
 
 ### 2. Point the Agent at it
 
@@ -194,6 +192,7 @@ DD_APM_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'     # trac
 DD_ADDITIONAL_ENDPOINTS='{"http://<collector>:8226": ["struct"]}'         # metrics
 DD_LOGS_CONFIG_FORCE_USE_HTTP=true                                        # logs over HTTP, never TCP
 DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "<collector>", "Port": 8226, "use_ssl": false, "is_reliable": false}]'   # logs
+DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100                           # protects Datadog's spans within the limits below
 ```
 
 The same in `datadog.yaml`:
@@ -204,6 +203,8 @@ additional_endpoints:
 apm_config:
   additional_endpoints:
     "http://<collector>:8226": ["struct"]
+  trace_writer:
+    connection_limit: 100
 logs_config:
   force_use_http: true
   additional_endpoints:
@@ -214,23 +215,31 @@ logs_config:
 collector cannot read. `is_reliable: false` makes the copy best effort: the Agent
 drops a copy it cannot deliver rather than retrying it.
 
-serverless-init (Cloud Run), in the application container's environment, with the collector
-as a sidecar:
+`trace_writer.connection_limit` protects the spans the Agent sends to Datadog, up to a limit.
+The Agent's trace writer holds one waiting payload per destination and splits its connections
+(5 by default) between Datadog and the copy, so the copy gets 2. When the collector stops
+answering (every replica gone or frozen), each send to it waits 10 seconds and is tried
+4 times. The copy's 2 connections fill up, the writer stops, and the Agent refuses new
+spans from the applications (`429 Too Many Requests`), so Datadog loses them too. With
+100, each destination gets 50 connections, so the copy can hold up to 50 payloads waiting
+on a collector that never answers while Datadog's payloads go out as usual. Those 50 are a
+fixed capacity, not a guarantee: an Agent that produces trace payloads faster than the
+copy's sends time out can fill them, and the writer then stops as before. Each waiting
+payload also stays in the Agent's memory until it is sent or dropped.
 
-```bash
-DD_APM_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
-DD_ADDITIONAL_ENDPOINTS='{"http://127.0.0.1:8226": ["struct"]}'
-DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS='[{"api_key": "struct", "Host": "127.0.0.1", "Port": 8226, "use_ssl": false, "is_reliable": true}]'
-```
-
-Here the log copy is `is_reliable: true`, unlike on a full Agent. serverless-init 1.12.1
-with an `is_reliable: false` log copy delivered only part of the log lines, to Datadog as
-well as to the copy (in a test of 6,001 lines, Datadog received 3,752 to 4,761 of them,
-whether the copy went to this collector or to a second Datadog intake); with
-`is_reliable: true` both received all 6,001. serverless-init sends synchronously, so a copy
-that is slow or refuses makes it lose Datadog data too: that is why the collector runs
-beside it rather than across the internet. serverless-init always sends logs over HTTP, so
-it needs no `force_use_http`.
+The setting was tested on Kubernetes (k3s) with Agent 7.86, two collector replicas,
+applications sending 400 spans a second and a stand-in for Datadog's intake that counted
+what arrived. The copy collector was killed, scaled to 0, frozen for 60 seconds and for
+5 minutes, slowed by 3 seconds, restarted with a rolling update, crashed in one replica and
+lost one pod. Without the setting, Datadog lost 6 to
+11 percent of the spans sent in a run with a 60-second outage and 35 percent with a
+5-minute outage. With it, Datadog received every span in every case, with no duplicates
+and no errors in the applications, for both `is_reliable` settings; Datadog's logs and
+metrics stayed complete, and the trace-agent's memory peaked at 61 MiB. Higher span rates
+and larger payloads were not tested. The copy can lose what is sent while the collector is
+down (64 percent of the spans in the 5-minute freeze; none in the 60-second freeze, which
+the Agent's retries covered), and can receive some spans, logs and metric points twice
+after an outage or a slowdown.
 
 The Agent sends host metadata to `/intake/`, which the collector does not accept. The Agent
 logs `405 Method Not Allowed ... /intake/` now and then and retries; nothing else is
