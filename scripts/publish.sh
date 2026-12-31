@@ -29,14 +29,14 @@ PAGES_REMOTE="${PAGES_REMOTE:-https://github.com/$REPOSITORY.git}"
 # The upstream image's own copy on GHCR: the same digest as the Docker Hub name
 # the Dockerfile uses, so nothing here pulls from Docker Hub.
 UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib}"
-UPSTREAM_REF="${UPSTREAM_REF:-$(sed -n 's/^FROM otel\/opentelemetry-collector-contrib:\([^[:space:]]*\)$/\1/p' Dockerfile)}"
+UPSTREAM_REF="$(python3 scripts/release.py upstream-ref)"
 [[ "$UPSTREAM_REF" == "$UPSTREAM"@sha256:* ]] || {
-  echo "::error::Dockerfile FROM must pin otel/opentelemetry-collector-contrib:$UPSTREAM@sha256:<digest>" >&2
+  echo "::error::Dockerfile FROM ($UPSTREAM_REF) does not match UPSTREAM ($UPSTREAM)" >&2
   exit 1
 }
 DIST="${DIST:-dist}"
 INSTALLER="struct-otel-collector-install.sh"
-LOCAL_TAG="struct-otel-collector:release-check"
+LOCAL_TAG="${LOCAL_TAG:-struct-otel-collector:release-check}"
 read -r -a DOCKER <<< "${DOCKER:-docker}"
 read -r -a HELM <<< "${HELM:-helm}"
 

@@ -398,6 +398,61 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
             raise AssertionError(f"an image with {added} was accepted")
 
 
+def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
+    """Exercise scripts/publish.sh build (Buildx --load --build-context with pinned digest) and release.py check-contents."""
+    if not shutil.which("helm"):
+        print("    (helm not on PATH; skipping scripts/publish.sh build rehearsal)")
+        return
+    release = load_script("release.py")
+    version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
+    tag = f"struct-otel-collector-publish-test:{RUN_ID}"
+    with tempfile.TemporaryDirectory() as dist:
+        env = {
+            **os.environ,
+            "VERSION": version,
+            "UPSTREAM": upstream,
+            "DIST": dist,
+            "LOCAL_TAG": tag,
+            "DOCKER": " ".join(docker_command()),
+        }
+        try:
+            built = subprocess.run(
+                ["bash", str(PACKAGE_DIR / "scripts" / "publish.sh"), "build"],
+                cwd=PACKAGE_DIR, env=env, capture_output=True, text=True, timeout=600,
+            )
+            assert built.returncode == 0, f"publish.sh build failed:\n{built.stdout}\n{built.stderr}"
+            checked = subprocess.run(
+                [
+                    "python3", str(PACKAGE_DIR / "scripts" / "release.py"), "check-contents",
+                    "--image-files", str(Path(dist) / "image-files.txt"),
+                    "--chart", str(Path(dist) / f"struct-otel-collector-{version}.tgz"),
+                    "--installer", str(Path(dist) / "struct-otel-collector-install.sh"),
+                ],
+                cwd=PACKAGE_DIR, capture_output=True, text=True, timeout=60,
+            )
+            assert checked.returncode == 0, f"check-contents failed:\n{checked.stdout}\n{checked.stderr}"
+            # A syntactically valid nonexistent digest must fail fatally without falling back to the tag.
+            bogus_dir = Path(dist) / "bogus"
+            bogus_dir.mkdir()
+            bogus_ref = f"{upstream}@sha256:{'0' * 64}"
+            (bogus_dir / "Dockerfile").write_text(
+                f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}\n"
+            )
+            mirror = os.environ.get(
+                "STRUCT_TEST_UPSTREAM_IMAGE",
+                "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib",
+            )
+            bogus = docker(
+                "buildx", "build", "--load", "--tag", f"{tag}-bogus",
+                "--build-context",
+                f"otel/opentelemetry-collector-contrib:{bogus_ref}=docker-image://{mirror}:{bogus_ref}",
+                str(bogus_dir),
+            )
+            assert bogus.returncode != 0, "buildx succeeded with a nonexistent upstream digest"
+        finally:
+            docker("rmi", "-f", tag, f"{tag}-bogus")
+
+
 TESTS = [
     test_chart_lints,
     test_default_render_has_a_collector_per_node_and_one_for_the_cluster,
@@ -411,6 +466,7 @@ TESTS = [
     test_default_presets_exist_in_the_image,
     test_what_the_chart_renders_validates_on_the_image,
     test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer,
+    test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check,
 ]
 
 

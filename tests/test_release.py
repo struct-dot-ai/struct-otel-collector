@@ -154,6 +154,7 @@ class PackageVersionTests(unittest.TestCase):
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0"),
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0"),
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0@sha256:" + "0" * 64),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:" + "A" * 64),
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:notadigest"),
             ("install/install.sh", r'^UPSTREAM_VERSION=".*"$', 'UPSTREAM_VERSION="0.167.0"'),
             ("chart/struct-otel-collector/values.yaml", r"^  repository: .*$", "  repository: struct-otel-collector"),
@@ -165,6 +166,57 @@ class PackageVersionTests(unittest.TestCase):
         # The next revision moves version and appVersion together.
         set_chart_version(self.package, "0.166.0-12")
         self.assertEqual(package.check_package(package.read_package(self.package)), ("0.166.0-12", "0.166.0"))
+
+    def test_upstream_ref_reader_and_publish_script_guards(self):
+        ref = package.upstream_ref(PACKAGE_DIR)
+        self.assertRegex(ref, r"^\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$")
+        cli = subprocess.run(
+            ["python3", str(PACKAGE_DIR / "scripts" / "release.py"), "upstream-ref"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(cli.stdout.strip(), ref)
+
+        import sys
+        sys.path.insert(0, str(PACKAGE_DIR / "tests"))
+        import harness
+        with patch.dict(os.environ, {"STRUCT_TEST_UPSTREAM_IMAGE": ""}, clear=False):
+            self.assertEqual(harness.upstream_build_context_args(self.package), [])
+        mirror = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"
+        with patch.dict(os.environ, {"STRUCT_TEST_UPSTREAM_IMAGE": mirror}, clear=False):
+            self.assertEqual(
+                harness.upstream_build_context_args(self.package),
+                ["--build-context", f"otel/opentelemetry-collector-contrib:{ref}=docker-image://{mirror}:{ref}"],
+            )
+
+        # publish.sh derives UPSTREAM_REF unconditionally from Dockerfile and fails before running docker.
+        for label, extra_env, dockerfile_line in (
+            ("mismatched UPSTREAM", {"UPSTREAM": "0.167.0"}, None),
+            ("missing digest pin", {}, "FROM otel/opentelemetry-collector-contrib:0.166.0\n"),
+            ("uppercase digest", {}, f"FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:{'A' * 64}\n"),
+            ("env override ignored when mismatched", {"UPSTREAM": "0.167.0", "UPSTREAM_REF": f"0.167.0@sha256:{'0' * 64}"}, None),
+        ):
+            with self.subTest(case=label):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                copy_dir = Path(temp.name) / "pkg"
+                copy_package(copy_dir)
+                if dockerfile_line is not None:
+                    (copy_dir / "Dockerfile").write_text(dockerfile_line)
+                env = {
+                    **os.environ,
+                    "VERSION": "0.166.0-1",
+                    "UPSTREAM": "0.166.0",
+                    "DOCKER": "false",
+                    "HELM": "false",
+                    "DIST": str(Path(temp.name) / "dist"),
+                    **extra_env,
+                }
+                result = subprocess.run(
+                    ["bash", str(copy_dir / "scripts" / "publish.sh"), "build"],
+                    cwd=copy_dir, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((Path(temp.name) / "dist").exists())
 
     def test_the_reader_handles_quotes_comments_and_nested_keys_like_yaml(self):
         text = (

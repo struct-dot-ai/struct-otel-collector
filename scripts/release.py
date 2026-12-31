@@ -70,6 +70,10 @@ PLATFORMS = ("linux/amd64", "linux/arm64")
 VERSION = re.compile(
     r"(?P<upstream>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-(?P<revision>[1-9][0-9]*)"
 )
+DOCKERFILE_FROM = re.compile(
+    r"^FROM otel/opentelemetry-collector-contrib:(?P<ref>(?P<version>[^@\s]+)@sha256:[0-9a-f]{64})$",
+    re.MULTILINE,
+)
 
 # Never published, wherever it sits: instructions for working on the package, and its tests.
 INTERNAL_NAMES = ("AGENTS.md", "CLAUDE.md")
@@ -117,13 +121,24 @@ def _match(pattern: str, text: str) -> str | None:
     return found.group(1) if found else None
 
 
+def upstream_ref(package_dir: Path = PACKAGE_DIR) -> str:
+    """The Dockerfile's pinned upstream `<version>@sha256:<digest>` reference."""
+    found = DOCKERFILE_FROM.search((package_dir / "Dockerfile").read_text())
+    if not found:
+        raise ReleaseError(
+            "Dockerfile must pin otel/opentelemetry-collector-contrib:<version>@sha256:<64-lowercase-hex>."
+        )
+    return found.group("ref")
+
+
 def read_package(package_dir: Path = PACKAGE_DIR) -> dict[str, str | None]:
     """Every place in the package that names the version, as written there."""
     chart_dir = package_dir / "chart" / "struct-otel-collector"
     chart = (chart_dir / "Chart.yaml").read_text()
     values = (chart_dir / "values.yaml").read_text()
+    dockerfile_from = DOCKERFILE_FROM.search((package_dir / "Dockerfile").read_text())
     return {
-        "Dockerfile FROM": _match(r"^FROM otel/opentelemetry-collector-contrib:([^@\s]+)@sha256:[0-9a-f]{64}$", (package_dir / "Dockerfile").read_text()),
+        "Dockerfile FROM": dockerfile_from.group("version") if dockerfile_from else None,
         "install.sh UPSTREAM_VERSION": _match(r'^UPSTREAM_VERSION="([^"]*)"$', (package_dir / "install" / "install.sh").read_text()),
         "Chart.yaml name": yaml_scalar(chart, "name"),
         "Chart.yaml version": yaml_scalar(chart, "version"),
@@ -460,7 +475,7 @@ def check_installer(version: str, built: bytes, base: str = f"https://github.com
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("version", "plan", "check-contents", "check-public", "chart-index", "check-chart", "check-installer"))
+    parser.add_argument("command", choices=("version", "upstream-ref", "plan", "check-contents", "check-public", "chart-index", "check-chart", "check-installer"))
     parser.add_argument("--pages", type=Path, help="chart-index: the checkout of the gh-pages branch, which holds the chart packages")
     parser.add_argument("--base", default=CHART_REPOSITORY, help="chart-index and check-chart: the chart repository's address (a rehearsal's local server)")
     parser.add_argument("--image-files", type=Path, help="check-contents: a file listing every path in the built image, one a line")
@@ -470,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "version":
             print(check_package(read_package())[0])
+        elif args.command == "upstream-ref":
+            print(upstream_ref())
         elif args.command == "plan":
             request = plan(dict(os.environ))
             print(json.dumps(request, indent=2))

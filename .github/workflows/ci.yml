@@ -36,8 +36,7 @@ jobs:
       # from Docker Hub.
       - name: Pull the upstream image from GHCR
         run: |
-          upstream=$(sed -n 's/^FROM otel\/opentelemetry-collector-contrib:\([^[:space:]]*\)$/\1/p' Dockerfile)
-          test -n "$upstream"
+          upstream=$(python3 scripts/release.py upstream-ref)
           docker pull "$STRUCT_TEST_UPSTREAM_IMAGE:$upstream"
       - name: Run config tests
         run: uv run python tests/test_configs.py
