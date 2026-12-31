@@ -274,23 +274,20 @@ def replies(c, old):
     ids = set()
     for comment in c["comments"]:
         number = comment["id"]
-        require(type(number) is int and number > 0 and number not in ids)
-        ids.add(number)
+        require(type(number) is int and number > 0)
         url = comment["url"]
         match = COMMENT.fullmatch(url.removeprefix(prefix)) if url.startswith(prefix) else None
         if not match or str(number) != match[2]:
             continue
         stream = match[1]
+        key = (stream, number)
+        require(key not in ids)
+        ids.add(key)
         seen[stream] = max(seen.get(stream, 0), number)
         author = comment["author"].casefold()
-        if (
-            comment["maintainer"] is True
-            and LOGIN.fullmatch(author)
-            and not author.endswith("bot")
-            and author not in {"codex", "copilot", "dependabot", "github-actions"}
-        ):
+        if comment["maintainer"] is True and LOGIN.fullmatch(author):
             require(type(comment["body"]) is str)
-            comments[number] = (stream, comment)
+            comments.setdefault(number, []).append((stream, comment))
     return seen, comments
 
 
@@ -330,8 +327,9 @@ def decisions(result, old, state, comments, warnings, context):
             if cited(context["description"], quote):
                 record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
         elif number in comments:
-            _, reply = comments[number]
-            if cited(reply["body"], quote):
+            matches = [row for _, row in comments[number] if cited(row["body"], quote)]
+            if len(matches) == 1:
+                reply = matches[0]
                 record.update(
                     confirmation_comment_id=number,
                     reply_hash=hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest(),

@@ -454,6 +454,26 @@ class Flow(unittest.TestCase):
             self.api.rows[path][-1].update(user=dict(AUTHOR, id=123), author_association="OWNER")
         self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [False] * 3)
 
+    def test_matching_numeric_ids_across_independent_streams_collect_cleanly(self):
+        self.api.roles["alex"] = "admin"
+        self.api.rows["issues/3/comments"].append(dict(
+            id=500, user=AUTHOR, body="I confirm P1.",
+            html_url=f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-500",
+        ))
+        self.api.rows["pulls/3/comments"].append(dict(
+            id=500, user=OWNER, body="Inline note.",
+            html_url=f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r500",
+        ))
+        _, packet = self.collect()
+        self.assertEqual([(n["kind"], n["id"]) for n in packet["comments"]], [("issue", 500), ("inline", 500)])
+        # Duplicate ID within the same stream still fails closed.
+        self.api.rows["issues/3/comments"].append(dict(
+            id=500, user=OWNER, body="Duplicate issue comment.",
+            html_url=f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-500",
+        ))
+        with self.assertRaisesRegex(ValueError, "Duplicate discussion IDs"):
+            self.collect()
+
     def test_author_confirmation_requires_current_identity_and_role_with_any_client(self):
         note = {
             "id": 17,

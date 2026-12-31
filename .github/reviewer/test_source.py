@@ -100,9 +100,11 @@ class GitReview(unittest.TestCase):
             docs = root / "docs"
             docs.mkdir()
             old = {
-                "plain.md": "", "active.mdx": "export const example = 1\n",
+                "plain.md": "", "plain.rst": "", "active.mdx": "export const example = 1\n",
                 "new.mdx": "", "mode.txt": "", "script.md": "#!/bin/sh\n",
                 "directive.rst": ".. raw:: html\n", "old.md": "import Widget from './widget'\n",
+                "old-testcode.rst": ".. testcode::\n\n   x = 1\n",
+                "old-doctest.rst": ".. doctest::\n\n   >>> 1 + 1\n   2\n",
             }
             for name, prefix in old.items():
                 (docs / name).write_text(prefix + "context\n" * 8 + "old\n")
@@ -118,7 +120,21 @@ class GitReview(unittest.TestCase):
                 if name == "old.md":
                     (docs / name).unlink()
                     name, prefix = "moved.md", ""
+                if name == "old-testcode.rst":
+                    (docs / name).unlink()
+                    name, prefix = "moved-testcode.rst", ""
+                if name == "old-doctest.rst":
+                    (docs / name).unlink()
+                    name, prefix = "moved-doctest.rst", ""
                 (docs / name).write_text(prefix + "context\n" * 8 + "new\n" * 1000)
+            added_rst = {
+                "added-testcode.rst": ".. testcode::\n\n   x = 1\n",
+                "added-doctest.rst": ".. doctest::\n\n   >>> 1 + 1\n   2\n",
+                "added-testsetup.rst": ".. testsetup::\n\n   x = 1\n",
+                "added-testcleanup.rst": ".. testcleanup::\n\n   x = 0\n",
+            }
+            for name, prefix in added_rst.items():
+                (docs / name).write_text(prefix + "new\n" * 1001)
             (root / "code.py").unlink()
             (docs / "code.md").write_text(code + "new\n")
             (docs / "mode.txt").chmod(0o755)
@@ -137,12 +153,21 @@ class GitReview(unittest.TestCase):
             diff = git("diff", "-M", "-U0", base, head, "--", "code.py", "docs/code.md")
             self.assertIn("rename from code.py\n", diff)
             self.assertIn("rename to docs/code.md\n", diff)
-            for name in (*old, "code.py"):
+            for name in (*old, *added_rst, "code.py"):
                 with self.subTest(name=name), patch("run.Path.cwd", return_value=root):
                     change = file(f"docs/{name}", 1000)
                     if name == "old.md":
                         change.update(status="renamed", filename="docs/moved.md",
                                       previous_filename="docs/old.md")
+                    if name == "old-testcode.rst":
+                        change.update(status="renamed", filename="docs/moved-testcode.rst",
+                                      previous_filename="docs/old-testcode.rst")
+                    if name == "old-doctest.rst":
+                        change.update(status="renamed", filename="docs/moved-doctest.rst",
+                                      previous_filename="docs/old-doctest.rst")
+                    if name in added_rst:
+                        change.update(status="added", additions=1001, deletions=0,
+                                      patch="@@ -0,0 +1,1001 @@\n" + "+new\n" * 1001)
                     if name == "code.py":
                         change = dict(file("docs/code.md"), status="renamed",
                                       previous_filename="code.py", patch="@@" + diff.split("\n@@", 1)[1])
@@ -151,12 +176,17 @@ class GitReview(unittest.TestCase):
                     result = sample_result(base, head)
                     result["requirements"][0]["tests"]["detail"] += " Passed locally."
                     bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
-                    expected = name == "plain.md"
+                    expected = name in {"plain.md", "plain.rst"}
 
                     def send(number, fields, *, approve=False):
                         self.assertEqual(approve, expected)
                         if not expected:
-                            charged = {"code.py": 2000, "old.md": 1008}.get(name, 1001)
+                            charged = {
+                                "code.py": 2000,
+                                "old.md": 1008,
+                                "old-testcode.rst": 1008,
+                                "old-doctest.rst": 1008,
+                            }.get(name, 1001)
                             self.assertIn(f"{charged} changed lines", fields["body"])
                         return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
 

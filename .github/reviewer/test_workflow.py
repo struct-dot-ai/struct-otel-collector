@@ -57,6 +57,14 @@ class Workflow(unittest.TestCase):
         self.assertLess(feedback.index("run.py validate"), feedback.index("permission-pull-requests: write"))
         self.assertIn("github.repository == 'struct-dot-ai/struct-otel-collector'", begin)
         self.assertIn("repositories: struct-otel-collector", feedback)
+        for expr in (
+            "vars.STRUCT_REVIEW_APP_SLUG || vars.PR_REVIEW_BOT",
+            "vars.STRUCT_REVIEW_AZURE_RESOURCE || 'homestead-ai-eastus2'",
+            "secrets.STRUCT_REVIEW_AZURE_KEY || secrets.AZURE_OPENAI_KEY",
+            "vars.STRUCT_REVIEW_CLIENT_ID || secrets.PR_REVIEW_GH_APP_CLIENT_ID",
+            "secrets.STRUCT_REVIEW_PRIVATE_KEY || secrets.PR_REVIEW_GH_APP_PRIVATE_KEY",
+        ):
+            self.assertIn(expr, feedback)
         self.assertIn("environment: struct-review", feedback)
 
         with tempfile.TemporaryDirectory() as directory:

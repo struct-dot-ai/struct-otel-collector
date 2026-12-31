@@ -617,6 +617,27 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(self.review(reply(NATURAL, **changes))["verdict"], "REQUEST_CHANGES")
         self.assertEqual(self.review(reply(NATURAL), quote="Yes")["verdict"], "REQUEST_CHANGES")
         self.assertEqual(self.review(reply("I confirm P1."), quote=NATURAL)["verdict"], "REQUEST_CHANGES")
+        # Human maintainer logins ending in "bot" (e.g. talbot) are valid confirmers.
+        talbot = reply(NATURAL, author="talbot")
+        self.assertEqual(self.review(talbot)["verdict"], "APPROVE")
+
+    def test_matching_numeric_ids_across_streams_disambiguate_or_fail_closed(self):
+        issue = reply(NATURAL, number=123)
+        inline = reply(
+            "Unrelated inline note.",
+            number=123,
+            url=f"https://github.com/{REPO}/pull/42#discussion_r123",
+        )
+        # Distinct bodies across streams confirm the exact matching comment without colliding.
+        confirmed = self.review(issue, others=[inline])
+        self.assertEqual(confirmed["verdict"], "APPROVE")
+        self.assertIn(f"[Confirmed by maintainer]({issue['url']})", confirmed["summary"])
+        # Identical matching bodies across two streams are ambiguous and fail closed.
+        ambiguous = dict(inline, body=NATURAL)
+        self.assertEqual(self.review(issue, others=[ambiguous])["verdict"], "REQUEST_CHANGES")
+        # Duplicate IDs within the same stream are rejected.
+        duplicate = reply("Another issue note.", number=123)
+        self.assertIn("Incomplete", self.review(issue, others=[duplicate])["summary"])
 
     def test_reviewer_reassesses_confirmation_after_a_push(self):
         note = reply("That default and the override work for me.")

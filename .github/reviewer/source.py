@@ -17,7 +17,7 @@ class StaleRevision(ValueError):
 # Treat active markup, scripts and executable documentation directives
 # conservatively even when they are outside the GitHub patch.
 ACTIVE = re.compile(
-    rb"^\s*(?:#!|(?:import|export)\b|\.\.\s+(?:raw|include|exec|code-cell)::)"
+    rb"^\s*(?:#!|(?:import|export)\b|\.\.\s+(?:raw|include|exec|code-cell|testcode|doctest|testsetup|testcleanup)::)"
     rb"|<[a-z!/]|[{}]|\x00", re.I,
 )
 
