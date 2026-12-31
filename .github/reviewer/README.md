@@ -3,7 +3,7 @@
 The [workflow](../workflows/struct-review.yml) uses a read-only Codex Action with
 the Azure OpenAI Responses API. The reviewer reads the three-dot diff and follows source references directly in Git.
 A separate policy validates the output and decides whether the GitHub App may
-approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
+approve. The reviewer cannot merge. See the [review policy](../PR_REVIEW_POLICY.md).
 
 The first and final jobs use the workflow token with issue and pull request
 write permissions for reactions, labels and status comments. The check job

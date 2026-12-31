@@ -11,7 +11,7 @@ from unittest.mock import patch
 import context
 import run
 import transport
-from findings import Revision, prepare, right_hunks
+from findings import Revision, parse_patch, prepare, right_hunks
 
 BASE, HEAD = "a" * 40, "b" * 40
 BOT = "example[bot]"
@@ -417,6 +417,21 @@ class Flow(unittest.TestCase):
         self.api.roles["owner"] = "admin"
         with self.assertRaises(context.Skip):
             self.collect(command({**OWNER, "id": 151}))
+        # Private org members appear as CONTRIBUTOR or NONE in comment author_association
+        # and must still be authorized via their current Maintain/Admin repository role.
+        for assoc in ("CONTRIBUTOR", "NONE"):
+            for role in ("maintain", "admin"):
+                self.api.roles["owner"] = role
+                ev = command()
+                ev["comment"]["author_association"] = assoc
+                _, packet = self.collect(ev)
+                self.assertEqual(packet["head_sha"], HEAD)
+        # Conversely, MEMBER association alone never grants requester authority.
+        self.api.roles["owner"] = "write"
+        ev = command()
+        ev["comment"]["author_association"] = "MEMBER"
+        with self.assertRaisesRegex(context.Skip, "maintainer"):
+            self.collect(ev)
 
     def test_comment_metadata(self):
         self.api.roles["alex"] = "admin"
@@ -989,7 +1004,12 @@ class Flow(unittest.TestCase):
 
     def test_diff_hunks(self):
         data = "@@ -1,2 +1,2 @@\n---literal\n+++literal\n ok\n@@ -10 +10 @@\n-old\n+new\n\\ No newline at end of file"
+        self.assertEqual(parse_patch(data), (True, [(1, 3, {1}), (10, 11, {10})], 2, 2))
         self.assertEqual(right_hunks(data), [(1, 3, {1}), (10, 11, {10})])
+        deletion_only = "@@ -1,2 +0,0 @@\n-gone1\n-gone2"
+        self.assertEqual(parse_patch(deletion_only), (True, [(0, 0, set())], 0, 2))
+        self.assertEqual(right_hunks(deletion_only), [])
+        self.assertEqual(parse_patch(data.split("+new")[0]), (False, [], 0, 0))
         self.assertFalse(right_hunks(data.split("+new")[0]))
         self.assertFalse(right_hunks(None))
         findings = [

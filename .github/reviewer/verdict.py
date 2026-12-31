@@ -7,6 +7,8 @@ import re
 import unicodedata
 from pathlib import Path
 
+from findings import parse_patch
+
 SCHEMA = json.loads(Path(__file__).with_name("schema.json").read_text(encoding="utf-8"))
 DEFS = SCHEMA["$defs"]
 LEVELS = {"INFO": "ℹ️ **INFO**", "WARNING": "⚠️ **WARNING**", "ERROR": "❌ **ERROR**"}
@@ -91,35 +93,12 @@ def path_ok(path):
 
 
 def complete_patch(patch, counts):
-    # Count both sides of each hunk. A truncated context line can leave + and - totals intact.
-    old = new = additions = deletions = 0
-    for line in patch.rstrip("\n").split("\n"):
-        header = re.fullmatch(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@.*", line)
-        if header:
-            if old or new:
-                return False
-            old, new = int(header[1] or 1), int(header[2] or 1)
-        elif line == r"\ No newline at end of file":
-            continue
-        elif line and line[0] in " +-":
-            old -= line[0] != "+"
-            new -= line[0] != "-"
-            additions += line[0] == "+"
-            deletions += line[0] == "-"
-            if min(old, new) < 0:
-                return False
-        else:
-            return False
-    return old == new == 0 and (additions, deletions) == counts and sum(counts) > 0
+    # Count both sides of each hunk via the shared parser in findings.py.
+    ok, _, additions, deletions = parse_patch(patch)
+    return ok and (additions, deletions) == counts and sum(counts) > 0
 
 
 PROSE = (".md", ".mdx", ".rst", ".txt")
-
-
-def documentation_tree(path):
-    return "docs" in path.split("/")[:-1] or path.startswith(
-        ("external-docs/", "engineering/product/", "engineering/architecture/")
-    )
 
 
 def prose_paths(file):

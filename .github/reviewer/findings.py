@@ -28,42 +28,55 @@ class Revision:
             raise ValueError("The reviewed pull request changed or closed")
 
 
-def right_hunks(patch):
-    """Return complete right-side hunk intervals and the additions in each."""
+def parse_patch(patch):
+    """Parse a unified diff into completeness, right-side hunk intervals and line counts.
+
+    Preserves deletion-only hunks (with empty addition sets) in the returned hunk list.
+    """
     if not patch:
-        return []
+        return False, [], 0, 0
     hunks = []
-    old = new = 0
+    old = new = additions = deletions = 0
     start = cursor = None
-    additions = set()
+    added = set()
     for line in patch.rstrip("\n").split("\n"):
         header = HUNK.fullmatch(line)
         if header:
             if old or new:
-                return []
+                return False, [], 0, 0
             old = int(header[2] or 1)
             new = int(header[4] or 1)
             start = cursor = int(header[3])
-            additions = set()
+            added = set()
         elif line == r"\ No newline at end of file":
             continue
         elif start is None or not line or line[0] not in " +-":
-            return []
+            return False, [], 0, 0
         else:
             if line[0] == "+":
-                additions.add(cursor)
+                added.add(cursor)
+                additions += 1
+            if line[0] == "-":
+                deletions += 1
             if line[0] != "+":
                 old -= 1
             if line[0] != "-":
                 new -= 1
                 cursor += 1
             if old < 0 or new < 0:
-                return []
+                return False, [], 0, 0
             if not old and not new:
-                if additions:
-                    hunks.append((start, cursor, additions))
+                hunks.append((start, cursor, added))
                 start = None
-    return [] if old or new else hunks
+    if old or new or start is not None or not hunks:
+        return False, [], 0, 0
+    return True, hunks, additions, deletions
+
+
+def right_hunks(patch):
+    """Return complete right-side hunk intervals and the additions in each."""
+    ok, hunks, _, _ = parse_patch(patch)
+    return [h for h in hunks if h[2]] if ok else []
 
 
 def prepare(revision, current, files, result):

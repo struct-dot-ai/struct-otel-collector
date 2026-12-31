@@ -56,6 +56,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("permissions:", feedback)
         self.assertLess(feedback.index("run.py validate"), feedback.index("permission-pull-requests: write"))
         self.assertIn("github.repository == 'struct-dot-ai/struct-otel-collector'", begin)
+        self.assertNotIn("author_association", begin)
         self.assertIn("repositories: struct-otel-collector", feedback)
         for expr in (
             "vars.STRUCT_REVIEW_APP_SLUG || vars.PR_REVIEW_BOT",
@@ -290,3 +291,269 @@ class Workflow(unittest.TestCase):
                 for expected in (status.REASONS[reason], "#issuecomment-80", "actions/runs/100"):
                     self.assertIn(expected, calls[-1][2]["body"])
             print(f"Review rehearsal {case} {reviewed} vs {changed} delivered={delivered} check=100 eyes=cleared")
+
+    def test_azure_resource_guard_fails_closed_and_contributor_maintainer_lifecycle(self):
+        """Exercise the real workflow shell guard and full stage lifecycle across all four rollout scenarios."""
+        import http.client
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import transport
+
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
+        guard = next(
+            line.strip()
+            for line in workflow.splitlines()
+            if "AZURE_RESOURCE" in line and "=~" in line
+        )
+        for value, expected_rc in (("", 1), ("bad resource!", 1), ("x", 1), ("example-azure-eastus2", 0)):
+            res = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail; {guard}"],
+                env={"PATH": os.environ["PATH"], "AZURE_RESOURCE": value},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, expected_rc, f"AZURE_RESOURCE={value!r}: {res.stderr}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@users.noreply.github.com",
+                     "-c", "commit.gpgSign=false", *args], cwd=root, text=True,
+                ).strip()
+
+            git("init", "-q", "-b", "main")
+            (root / "src.py").write_text("old = 1\n")
+            git("add", "src.py")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("switch", "-qc", "proposal")
+            (root / "src.py").write_text("new = 2\n")
+            git("commit", "-qam", "proposal")
+            head = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/pr/head", head)
+            git("switch", "-q", "main")
+
+            state = {
+                "head": head,
+                "roles": {"owner": "maintain", "alex": "write"},
+                "reviews": [],
+                "issue_comments": [],
+                "inline_comments": [],
+                "checks": {},
+                "labels": [],
+                "reactions": {},
+                "next_id": 100,
+                "fail_publish": False,
+            }
+            patch_text = "@@ -1 +1 @@\n-old = 1\n+new = 2"
+            files = [dict(filename="src.py", status="modified", additions=1, deletions=1, patch=patch_text)]
+            repo_obj = {"id": 42, "full_name": "struct-dot-ai/struct-otel-collector", "default_branch": "main"}
+
+            class GitHubStub(BaseHTTPRequestHandler):
+                def _send(self, code, payload):
+                    raw = json.dumps(payload).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _body(self):
+                    n = int(self.headers.get("Content-Length") or 0)
+                    return json.loads(self.rfile.read(n)) if n else {}
+
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0]
+                    prefix = "/repos/struct-dot-ai/struct-otel-collector/"
+                    if not path.startswith(prefix):
+                        return self._send(404, {})
+                    rel = path[len(prefix):]
+                    if rel == "pulls/3":
+                        return self._send(200, {
+                            "number": 3, "state": "open", "draft": False,
+                            "base": {"repo": repo_obj, "sha": base, "ref": "main"},
+                            "head": {"repo": repo_obj, "sha": state["head"]},
+                            "user": {"login": "alex", "type": "User", "id": 4},
+                            "title": "Synthetic PR", "body": f"Verified at {head}.", "changed_files": 1,
+                        })
+                    if rel.startswith("collaborators/") and rel.endswith("/permission"):
+                        login = rel.split("/")[1]
+                        uid = 5 if login == "owner" else 4
+                        return self._send(200, {"role_name": state["roles"][login], "user": {"id": uid}})
+                    if rel == "pulls/3/reviews":
+                        return self._send(200, state["reviews"])
+                    if rel == "pulls/3/comments":
+                        return self._send(200, state["inline_comments"])
+                    if rel == "issues/3/comments":
+                        return self._send(200, state["issue_comments"])
+                    if rel == "pulls/3/files":
+                        return self._send(200, files)
+                    if rel.endswith("/check-runs"):
+                        return self._send(200, {"check_runs": []})
+                    self._send(404, {})
+
+                def do_POST(self):
+                    body = self._body()
+                    if self.path == "/graphql":
+                        return self._send(200, {"data": {"repository": {"pullRequest": {
+                            "body": f"Verified at {head}.", "lastEditedAt": None, "editor": None,
+                            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        }}}})
+                    if self.path == "/repos/struct-dot-ai/struct-otel-collector/pulls/3/reviews":
+                        if state["fail_publish"]:
+                            return self._send(401, {"message": "bad credentials"})
+                        state["next_id"] += 1
+                        mapping = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMENT": "COMMENTED"}
+                        row = {
+                            "id": state["next_id"], "commit_id": body["commit_id"], "body": body["body"],
+                            "state": mapping[body["event"]], "user": {"login": "struct-review[bot]", "type": "Bot"},
+                        }
+                        state["reviews"].append(row)
+                        return self._send(200, row)
+                    self._send(404, {})
+
+                def log_message(self, *args):
+                    pass
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), GitHubStub)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+
+            def local_https(host, timeout=45, context=None):
+                self.assertEqual(host, "api.github.com")
+                return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+            def status_call(method, path, **data):
+                if method == "POST" and path.endswith("/reactions"):
+                    state["next_id"] += 1
+                    rid = state["next_id"]
+                    state["reactions"][rid] = data["content"]
+                    return {"id": rid}
+                if method == "DELETE" and "/reactions/" in path:
+                    state["reactions"].pop(int(path.rsplit("/", 1)[1]), None)
+                    return {}
+                if method == "POST" and path == "check-runs":
+                    state["next_id"] += 1
+                    cid = state["next_id"]
+                    state["checks"][cid] = {"status": data["status"], "conclusion": None}
+                    return {"id": cid}
+                if method == "PATCH" and path.startswith("check-runs/"):
+                    cid = int(path.split("/", 1)[1])
+                    state["checks"][cid] = {"status": data["status"], "conclusion": data["conclusion"]}
+                    return {"id": cid}
+                if method == "POST" and path == "issues/3/labels":
+                    state["labels"].extend(data["labels"])
+                    return {}
+                if method == "POST" and path == "labels":
+                    return {}
+                if method == "POST" and path == "issues/3/comments":
+                    state["issue_comments"].append({
+                        "id": state["next_id"] + 1,
+                        "user": {"login": "github-actions[bot]", "type": "Bot"},
+                        "body": data["body"],
+                    })
+                    state["next_id"] += 1
+                    return {"id": state["next_id"]}
+                raise AssertionError(f"Unexpected status call: {method} {path}")
+
+            def run_pass(comment_id, mode, app_slug, *, user_login="owner", assoc="CONTRIBUTOR",
+                         findings=(), push_mid_run=False, fail_auth=False):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tdir = Path(tmp)
+                    uid = 5 if user_login == "owner" else 4
+                    actor = {"login": user_login, "type": "User", "id": uid}
+                    ev = {
+                        "repository": repo_obj, "action": "created", "sender": actor,
+                        "issue": {"number": 3, "pull_request": {}},
+                        "comment": {"id": comment_id, "user": actor, "body": "/review", "author_association": assoc},
+                    }
+                    ev_path = tdir / "event.json"
+                    ev_path.write_text(json.dumps(ev))
+                    out = tdir / "out"
+                    base_env = {
+                        "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_SHA": base,
+                        "GITHUB_EVENT_PATH": str(ev_path), "GITHUB_OUTPUT": str(out),
+                        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_RUN_ID": str(comment_id),
+                        "RUNNER_TEMP": tmp, "GH_TOKEN": "tok",
+                        "STRUCT_REVIEW_MODE": mode, "APP_SLUG": app_slug, "REVIEW_BASE": base,
+                    }
+
+                    def stage(fn, arg, **extra):
+                        out.write_text("")
+                        with patch.dict(os.environ, {**base_env, **extra}, clear=True):
+                            fn(arg)
+                        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+
+                    with patch.object(transport.http.client, "HTTPSConnection", side_effect=local_https), \
+                            patch("status.change", side_effect=status_call):
+                        b = stage(status.main, "begin")
+                        if not b.get("target"):
+                            return b, None, None
+                        p = stage(status.main, "progress", TARGET=b["target"])
+                        c = stage(run.entrypoint, "collect", REVIEW_HEAD=b["target"])
+                        self.assertEqual(c.get("eligible"), "true")
+                        prepare_source(root, tdir)
+                        res = sample_result(base, head)
+                        res["findings"] = list(findings)
+                        (tdir / "codex-output.json").write_text(json.dumps(res))
+                        stage(run.entrypoint, "validate")
+                        if push_mid_run:
+                            state["head"] = "f" * 40
+                        state["fail_publish"] = fail_auth
+                        job_result = "success"
+                        d = {}
+                        try:
+                            d = stage(run.entrypoint, "deliver", REVIEW_TOKEN="app-tok", ISSUED_APP_SLUG="struct-review")
+                        except SystemExit as exc:
+                            self.assertEqual(exc.code, 1)
+                            job_result = "failure"
+                        finally:
+                            state["fail_publish"] = False
+                            state["head"] = head
+                        stage(
+                            status.main, "finish", TARGET=b["target"], COMMENT_ID=str(comment_id),
+                            CHECK_ID=p["check"], REACTION_ID=b["reaction"],
+                            BEGIN_RESULT="success", JOB_RESULT=job_result,
+                            REVIEW_STATE=d.get("review_state", ""), SKIP_CODE=d.get("skip_code", ""),
+                        )
+                        return b, state["checks"][int(p["check"])]["conclusion"], d.get("review_state")
+
+            # Unauthorized write user with MEMBER association is silently stopped in begin.
+            b0, _, _ = run_pass(200, "feedback", "struct-review[bot]", user_login="alex", assoc="MEMBER")
+            self.assertEqual(b0, {})
+            self.assertEqual(state["reviews"], [])
+
+            # 1. Feedback mode with org fallback (struct-review[bot]) and env override (struct-review),
+            #    requested by a Maintain user with CONTRIBUTOR association (private org membership).
+            for cid, slug in ((201, "struct-review[bot]"), (202, "struct-review")):
+                _, conc, rstate = run_pass(cid, "feedback", slug, assoc="CONTRIBUTOR")
+                self.assertEqual((conc, rstate), ("success", "COMMENTED"))
+            self.assertNotIn("eyes", state["reactions"].values())
+            self.assertIn("+1", state["reactions"].values())
+
+            # 2. Provider / auth failure after authorization -> check failure, eyes cleared, status comment, no approval.
+            before_reviews = len(state["reviews"])
+            _, conc, rstate = run_pass(203, "feedback", "struct-review", fail_auth=True)
+            self.assertEqual((conc, rstate), ("failure", None))
+            self.assertEqual(len(state["reviews"]), before_reviews)
+            self.assertIn("PR review failed", state["issue_comments"][-1]["body"])
+            self.assertNotIn("eyes", state["reactions"].values())
+
+            # 3. Push during analysis -> COMMENT on original SHA only, no approval.
+            _, conc, rstate = run_pass(204, "approve", "struct-review", push_mid_run=True)
+            self.assertEqual((conc, rstate), ("success", "COMMENTED"))
+            self.assertEqual(state["reviews"][-1]["commit_id"], head)
+            self.assertIn("The PR head changed", state["reviews"][-1]["body"])
+            self.assertEqual(state["labels"], [])
+
+            # 4. Eligible approval followed by adverse re-review on the same SHA -> APPROVED then CHANGES_REQUESTED.
+            _, conc, rstate = run_pass(205, "approve", "struct-review")
+            self.assertEqual((conc, rstate), ("success", "APPROVED"))
+            self.assertEqual(state["labels"], ["ai-approved"])
+            _, conc, rstate = run_pass(206, "approve", "struct-review", findings=[finding("WARNING", "src.py")])
+            self.assertEqual((conc, rstate), ("success", "CHANGES_REQUESTED"))
+            self.assertEqual([r["state"] for r in state["reviews"][-2:]], ["APPROVED", "CHANGES_REQUESTED"])
