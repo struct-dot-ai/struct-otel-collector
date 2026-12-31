@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -406,13 +407,23 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
 
 
 class LocalRegistry:
-    """Minimal in-process OCI v2 registry on 127.0.0.1 for local push-image rehearsals."""
+    """Minimal in-process OCI v2 HTTPS registry on 127.0.0.1 for local push-image rehearsals."""
 
-    def __init__(self) -> None:
+    def __init__(self, cert_dir: Path) -> None:
         self.blobs: dict[str, bytes] = {}
         self.manifests: dict[tuple[str, str], tuple[str, str, bytes]] = {}
         self._uploads: dict[str, bytearray] = {}
         self._lock = threading.Lock()
+        self.cert_file = cert_dir / "registry.crt"
+        key_file = cert_dir / "registry.key"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                "-days", "2", "-keyout", str(key_file), "-out", str(self.cert_file),
+            ],
+            check=True, capture_output=True, text=True,
+        )
         registry = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -590,6 +601,9 @@ class LocalRegistry:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certfile=str(self.cert_file), keyfile=str(key_file))
+        self._server.socket = tls.wrap_socket(self._server.socket, server_side=True)
         self.address = f"127.0.0.1:{self._server.server_address[1]}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -601,17 +615,20 @@ class LocalRegistry:
 
 def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
     """Exercise scripts/publish.sh build and multi-platform push-image against a local OCI registry."""
+    import urllib.error
+    import urllib.request
+
     release = load_script("release.py")
     version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
     tag = f"struct-otel-collector-publish-test:{RUN_ID}"
     builder = f"struct-otel-collector-test-{RUN_ID}"
-    registry = LocalRegistry()
-    local_images = (
-        f"{registry.address}/mirror-a/struct-otel-collector",
-        f"{registry.address}/mirror-b/struct-otel-collector",
-    )
     pushed_refs: list[str] = []
     with tempfile.TemporaryDirectory() as dist:
+        registry = LocalRegistry(Path(dist))
+        local_images = (
+            f"{registry.address}/mirror-a/struct-otel-collector",
+            f"{registry.address}/mirror-b/struct-otel-collector",
+        )
         helm_cmd = "helm"
         if not (shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE")):
             wrapper = Path(dist) / "helm-wrapper.sh"
@@ -651,14 +668,11 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             assert checked.returncode == 0, f"check-contents failed:\n{checked.stdout}\n{checked.stderr}"
 
             # Multi-platform push-image rehearsal: both architectures (linux/amd64, linux/arm64)
-            # pushed under two destination names to the in-process local registry, verified with
-            # release.py check-public and --version.
-            buildkit_cfg = Path(dist) / "buildkitd.toml"
-            buildkit_cfg.write_text(f'[registry."{registry.address}"]\n  http = true\n')
+            # pushed under two destination names to the in-process local HTTPS registry, verified
+            # with release.py check-public (trusting the test cert) and --version.
             docker(
                 "buildx", "create", "--name", builder, "--driver", "docker-container",
-                "--driver-opt", "network=host", "--buildkitd-config", str(buildkit_cfg),
-                check=True, timeout=180,
+                "--driver-opt", "network=host", check=True, timeout=180,
             )
             docker("buildx", "inspect", "--bootstrap", "--builder", builder, check=True, timeout=180)
             push_env = {
@@ -675,7 +689,22 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             digest = json.loads((Path(dist) / "image.json").read_text())["containerimage.digest"]
             assert digest.startswith("sha256:"), digest
             pushed_refs = [f"{name}@{digest}" for name in local_images]
-            release.check_public(version, images=local_images, scheme="http")
+            client_tls = ssl.create_default_context(cafile=str(registry.cert_file))
+
+            def fetch_local(url: str, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=30, context=client_tls) as resp:
+                        return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+                except urllib.error.HTTPError as err:
+                    return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+            release.check_public(
+                version,
+                images=local_images,
+                get=lambda url, accept: release.anonymous_get(url, accept, fetch=fetch_local),
+                scheme="https",
+            )
             ver_out = docker("run", "--rm", pushed_refs[0], "--version", check=True)
             assert upstream in (ver_out.stdout + ver_out.stderr), ver_out.stdout + ver_out.stderr
 
