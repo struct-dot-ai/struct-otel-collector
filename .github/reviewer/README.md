@@ -49,13 +49,14 @@ and updates the matrix. Both reviews remain comments.
    receiver, Actions write, contents write, merge, administration, or organization access.
 2. Create the `struct-review` environment restricted to `main`. By default the workflow
    reuses the existing organization secrets and variable (`PR_REVIEW_GH_APP_CLIENT_ID`,
-   `PR_REVIEW_GH_APP_PRIVATE_KEY`, `AZURE_OPENAI_KEY`, `PR_REVIEW_BOT`) and the
-   `homestead-ai-eastus2` Azure OpenAI resource (`gpt-6.1-sol` deployment), so no new
+   `PR_REVIEW_GH_APP_PRIVATE_KEY`, `AZURE_OPENAI_KEY`, `PR_REVIEW_BOT`), so no new
    secrets are required. To override any value per repository in the `struct-review`
    environment, set `STRUCT_REVIEW_CLIENT_ID`, `STRUCT_REVIEW_APP_SLUG` (without
-   `[bot]`), `STRUCT_REVIEW_AZURE_RESOURCE`, and secrets `STRUCT_REVIEW_PRIVATE_KEY`
-   and `STRUCT_REVIEW_AZURE_KEY`.
-3. Actions logs are public and can include Codex's commands, excerpts and final output.
+   `[bot]`), and secrets `STRUCT_REVIEW_PRIVATE_KEY` and `STRUCT_REVIEW_AZURE_KEY`.
+3. Use an approved Azure OpenAI resource with a deployment named `gpt-6.1-sol`. Set
+   `STRUCT_REVIEW_AZURE_RESOURCE` (as an organization, repository, or `struct-review`
+   environment variable) to the resource name; the workflow fails closed if it is unset.
+   Actions logs are public and can include Codex's commands, excerpts and final output.
    Use public repository evidence only. Keep private evidence and credentials out of
    prompts. The Action receives the model key only for the read-only review. The posting
    token is minted afterward.

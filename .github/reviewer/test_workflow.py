@@ -59,12 +59,14 @@ class Workflow(unittest.TestCase):
         self.assertIn("repositories: struct-otel-collector", feedback)
         for expr in (
             "vars.STRUCT_REVIEW_APP_SLUG || vars.PR_REVIEW_BOT",
-            "vars.STRUCT_REVIEW_AZURE_RESOURCE || 'homestead-ai-eastus2'",
+            "AZURE_RESOURCE: ${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}",
+            "https://${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}.openai.azure.com/openai/v1/responses",
             "secrets.STRUCT_REVIEW_AZURE_KEY || secrets.AZURE_OPENAI_KEY",
             "vars.STRUCT_REVIEW_CLIENT_ID || secrets.PR_REVIEW_GH_APP_CLIENT_ID",
             "secrets.STRUCT_REVIEW_PRIVATE_KEY || secrets.PR_REVIEW_GH_APP_PRIVATE_KEY",
         ):
             self.assertIn(expr, feedback)
+        self.assertNotIn("STRUCT_REVIEW_AZURE_RESOURCE ||", feedback)
         self.assertIn("environment: struct-review", feedback)
 
         with tempfile.TemporaryDirectory() as directory:
