@@ -653,9 +653,12 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             # Multi-platform push-image rehearsal: both architectures (linux/amd64, linux/arm64)
             # pushed under two destination names to the in-process local registry, verified with
             # release.py check-public and --version.
+            buildkit_cfg = Path(dist) / "buildkitd.toml"
+            buildkit_cfg.write_text(f'[registry."{registry.address}"]\n  http = true\n')
             docker(
                 "buildx", "create", "--name", builder, "--driver", "docker-container",
-                "--driver-opt", "network=host", check=True, timeout=180,
+                "--driver-opt", "network=host", "--buildkitd-config", str(buildkit_cfg),
+                check=True, timeout=180,
             )
             docker("buildx", "inspect", "--bootstrap", "--builder", builder, check=True, timeout=180)
             push_env = {
