@@ -211,6 +211,33 @@ class PackageVersionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((Path(temp.name) / "dist").exists())
 
+    def test_rehearsal_helpers_preserve_spaces_and_cancel_process_group_on_timeout(self):
+        import test_chart
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="dir with spaces ") as tmp:
+            bin_dir = Path(tmp) / "bin dir"
+            bin_dir.mkdir()
+            name = test_chart.write_wrapper(
+                bin_dir, "echo-wrapper", ["python3", "-c", "import sys; print('|'.join(sys.argv[1:]))", "arg with spaces"]
+            )
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res = subprocess.run([name, "second arg"], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.strip(), "arg with spaces|second arg")
+
+            marker = Path(tmp) / "escaped"
+            # Spawn a bash parent that launches a child writing a marker after 2s; timeout at 0.3s must kill both.
+            child_code = "import os, pathlib, time; time.sleep(2); pathlib.Path(os.environ['MARKER']).write_text('x')"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                test_chart.run_in_process_group(
+                    ["bash", "-c", 'python3 -c "$CHILD_CODE" & wait'],
+                    cwd=Path(tmp),
+                    env={**env, "MARKER": str(marker), "CHILD_CODE": child_code},
+                    timeout=0.3,
+                )
+            time.sleep(0.5)
+            self.assertFalse(marker.exists(), "child process survived process-group timeout cancellation")
+
     def test_the_reader_handles_quotes_comments_and_nested_keys_like_yaml(self):
         text = (
             "# header\nname: demo  # trailing\nversion: '1.2.3-4'\nappVersion: \"1.2.3-4\"\n"

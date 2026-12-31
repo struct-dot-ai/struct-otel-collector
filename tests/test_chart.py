@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -46,6 +47,7 @@ from harness import (
 )
 
 HELM_IMAGE = "alpine/helm:3.16.4"
+DEFAULT_UPSTREAM_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"
 KEY = "pk-chart-test"
 READ_ONLY_VERBS = {"get", "list", "watch"}
 
@@ -413,33 +415,73 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
             raise AssertionError(f"an image with {added} was accepted")
 
 
+def write_wrapper(bin_dir: Path, name: str, argv: list[str]) -> str:
+    """Create a simple PATH-resolved wrapper preserving exact argv boundaries (including spaces)."""
+    wrapper = bin_dir / name
+    wrapper.write_text(f"#!/usr/bin/env bash\nexec {shlex.join(argv)} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return name
+
+
+def run_in_process_group(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+) -> subprocess.CompletedProcess:
+    """Run `cmd` in its own session and terminate the entire process group before returning on timeout."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                proc.wait(timeout=wait_s)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        else:
+            proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
     """Exercise scripts/publish.sh build (Buildx --load --build-context with pinned digest) and release.py check-contents."""
     release = load_script("release.py")
     version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
     tag = f"struct-otel-collector-publish-test:{RUN_ID}"
     bogus_tag = f"{tag}-bogus"
+    mirror = os.environ.get("STRUCT_TEST_UPSTREAM_IMAGE", "").strip() or DEFAULT_UPSTREAM_IMAGE
     with tempfile.TemporaryDirectory() as dist:
-        helm_cmd = "helm"
-        if not use_local_helm():
-            wrapper = Path(dist) / "helm-wrapper.sh"
-            cmd = [*docker_command(), *helm_container_args([f"{PACKAGE_DIR}:/work:ro", f"{dist}:{dist}"], workdir="/work")]
-            wrapper.write_text(f"#!/usr/bin/env bash\nexec {shlex.join(cmd)} \"$@\"\n")
-            wrapper.chmod(0o755)
-            helm_cmd = str(wrapper)
+        bin_dir = Path(dist) / "bin"
+        bin_dir.mkdir()
+        docker_cmd = write_wrapper(bin_dir, "docker-wrapper", docker_command())
+        helm_argv = (
+            ["helm"]
+            if use_local_helm()
+            else [*docker_command(), *helm_container_args([f"{PACKAGE_DIR}:/work:ro", f"{dist}:{dist}"], workdir="/work")]
+        )
+        helm_cmd = write_wrapper(bin_dir, "helm-wrapper", helm_argv)
         env = {
             **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             "VERSION": version,
             "UPSTREAM": upstream,
+            "UPSTREAM_IMAGE": mirror,
             "DIST": dist,
             "LOCAL_TAG": tag,
-            "DOCKER": " ".join(docker_command()),
+            "DOCKER": docker_cmd,
             "HELM": helm_cmd,
         }
         try:
-            built = subprocess.run(
+            built = run_in_process_group(
                 ["bash", str(PACKAGE_DIR / "scripts" / "publish.sh"), "build"],
-                cwd=PACKAGE_DIR, env=env, capture_output=True, text=True, timeout=600,
+                cwd=PACKAGE_DIR, env=env, timeout=600,
             )
             assert built.returncode == 0, f"publish.sh build failed:\n{built.stdout}\n{built.stderr}"
             checked = subprocess.run(
@@ -461,10 +503,6 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             bogus_ref = f"{upstream}@sha256:{'0' * 64}"
             (bogus_dir / "Dockerfile").write_text(
                 f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}\n"
-            )
-            mirror = os.environ.get(
-                "STRUCT_TEST_UPSTREAM_IMAGE",
-                "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib",
             )
             bogus = docker(
                 "buildx", "build", "--load", "--tag", bogus_tag,

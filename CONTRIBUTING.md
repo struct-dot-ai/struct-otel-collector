@@ -21,7 +21,7 @@ run against a local ingest stand-in.
    lists the repository checks.
 
 From the repository root, using Python 3.10+, [uv](https://docs.astral.sh/uv/), and
-Docker:
+Docker with the Buildx plugin (`docker buildx version` must succeed):
 
 ```sh
 uv run --group dev python -m pytest -q tests/test_release.py
