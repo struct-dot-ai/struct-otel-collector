@@ -18,6 +18,7 @@ import base64
 import importlib.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -400,13 +401,22 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
 
 def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
     """Exercise scripts/publish.sh build (Buildx --load --build-context with pinned digest) and release.py check-contents."""
-    if not shutil.which("helm"):
-        print("    (helm not on PATH; skipping scripts/publish.sh build rehearsal)")
-        return
     release = load_script("release.py")
     version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
     tag = f"struct-otel-collector-publish-test:{RUN_ID}"
     with tempfile.TemporaryDirectory() as dist:
+        helm_cmd = "helm"
+        if not (shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE")):
+            wrapper = Path(dist) / "helm-wrapper.sh"
+            wrapper.write_text(
+                "#!/usr/bin/env bash\n"
+                f"exec {shlex.join(docker_command())} run --rm "
+                f"-v {shlex.quote(str(PACKAGE_DIR))}:/work:ro "
+                f"-v {shlex.quote(dist)}:{shlex.quote(dist)} "
+                f"-w /work {shlex.quote(HELM_IMAGE)} \"$@\"\n"
+            )
+            wrapper.chmod(0o755)
+            helm_cmd = str(wrapper)
         env = {
             **os.environ,
             "VERSION": version,
@@ -414,6 +424,7 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             "DIST": dist,
             "LOCAL_TAG": tag,
             "DOCKER": " ".join(docker_command()),
+            "HELM": helm_cmd,
         }
         try:
             built = subprocess.run(
