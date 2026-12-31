@@ -123,7 +123,7 @@ def read_package(package_dir: Path = PACKAGE_DIR) -> dict[str, str | None]:
     chart = (chart_dir / "Chart.yaml").read_text()
     values = (chart_dir / "values.yaml").read_text()
     return {
-        "Dockerfile FROM": _match(r"^FROM otel/opentelemetry-collector-contrib:(\S+)$", (package_dir / "Dockerfile").read_text()),
+        "Dockerfile FROM": _match(r"^FROM otel/opentelemetry-collector-contrib:([^@\s]+)@sha256:[0-9a-f]{64}$", (package_dir / "Dockerfile").read_text()),
         "install.sh UPSTREAM_VERSION": _match(r'^UPSTREAM_VERSION="([^"]*)"$', (package_dir / "install" / "install.sh").read_text()),
         "Chart.yaml name": yaml_scalar(chart, "name"),
         "Chart.yaml version": yaml_scalar(chart, "version"),

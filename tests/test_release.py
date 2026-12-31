@@ -152,6 +152,9 @@ class PackageVersionTests(unittest.TestCase):
             (chart, r"^version: .*$", "version: 00.166.0-1"),
             (chart, r"^name: .*$", "name: another-chart"),
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0"),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0"),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0@sha256:" + "0" * 64),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:notadigest"),
             ("install/install.sh", r'^UPSTREAM_VERSION=".*"$', 'UPSTREAM_VERSION="0.167.0"'),
             ("chart/struct-otel-collector/values.yaml", r"^  repository: .*$", "  repository: struct-otel-collector"),
         ):
@@ -659,6 +662,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(script.count("gh release create"), 1)
         self.assertIn('gh release create "v$VERSION" --repo "$REPOSITORY" --verify-tag --latest', script)
         self.assertEqual(subprocess.run(["bash", "-n", str(PUBLISH_SCRIPT)], capture_output=True).returncode, 0)
+
+    def test_every_workflow_pins_actions_and_hardens_jobs(self):
+        sha_ref = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(workflows)
+        for path in workflows:
+            wf = load_workflow(path)
+            with self.subTest(workflow=path.name):
+                self.assertIn("permissions", wf)
+                for job_name, job in wf["jobs"].items():
+                    self.assertIn("timeout-minutes", job, f"{path.name}:{job_name} missing timeout-minutes")
+                    for step in job.get("steps", []):
+                        uses = step.get("uses")
+                        if not uses or uses.startswith("./"):
+                            continue
+                        self.assertRegex(uses, sha_ref, f"{path.name}:{job_name} unpinned action {uses!r}")
+                        if uses.startswith("actions/checkout@"):
+                            self.assertEqual(
+                                (step.get("with") or {}).get("persist-credentials"),
+                                "false",
+                                f"{path.name}:{job_name} checkout must set persist-credentials: false",
+                            )
 
 
 if __name__ == "__main__":

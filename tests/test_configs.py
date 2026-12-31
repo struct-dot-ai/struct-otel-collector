@@ -92,8 +92,12 @@ def test_one_upstream_version_everywhere() -> None:
     """The Dockerfile, the install script and the chart name the same upstream release, and the
     chart's version is one release of it, <upstream>-<n>, which its appVersion repeats."""
     dockerfile = (PACKAGE_DIR / "Dockerfile").read_text()
-    image_version = re.search(r"^FROM otel/opentelemetry-collector-contrib:(\S+)$", dockerfile, re.MULTILINE)
-    assert image_version, "Dockerfile must pin otel/opentelemetry-collector-contrib:<version>"
+    image_version = re.search(
+        r"^FROM otel/opentelemetry-collector-contrib:([^@\s]+)@sha256:[0-9a-f]{64}$",
+        dockerfile,
+        re.MULTILINE,
+    )
+    assert image_version, "Dockerfile must pin otel/opentelemetry-collector-contrib:<version>@sha256:<digest>"
     install_version = re.search(r'^UPSTREAM_VERSION="([^"]+)"$', INSTALL_SCRIPT.read_text(), re.MULTILINE)
     assert install_version, "install.sh must set UPSTREAM_VERSION"
     chart = load_yaml(CHART_DIR / "Chart.yaml")

@@ -1,0 +1,37 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python-dev:
+        applies-to: version-updates
+        patterns:
+          - "*"
+  # Dockerfile, install/install.sh (UPSTREAM_VERSION and its AMD64/ARM64 SHA-256
+  # checksums), and chart/struct-otel-collector/Chart.yaml (version and appVersion)
+  # must all name the same upstream otel/opentelemetry-collector-contrib release.
+  # CI (tests/test_configs.py and tests/test_release.py) enforces that lockstep
+  # rule: when Dependabot proposes a new upstream collector tag, update
+  # install/install.sh and Chart.yaml in the same PR. Digest refreshes on the same
+  # tag require no other file changes.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        applies-to: version-updates
+        patterns:
+          - "*"

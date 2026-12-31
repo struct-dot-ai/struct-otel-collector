@@ -135,11 +135,29 @@ def docker(*args: str, check: bool = False, timeout: float | None = 300, input: 
 _image_built = False
 
 
+def upstream_build_context_args() -> list[str]:
+    """Point the Dockerfile's pinned FROM reference at a mirror (e.g. GHCR) when configured."""
+    mirror = os.environ.get("STRUCT_TEST_UPSTREAM_IMAGE", "").strip()
+    if not mirror:
+        return []
+    found = re.search(
+        r"^FROM (otel/opentelemetry-collector-contrib:([^@\s]+@sha256:[0-9a-f]{64}))$",
+        (PACKAGE_DIR / "Dockerfile").read_text(),
+        re.MULTILINE,
+    )
+    if not found:
+        raise RuntimeError(
+            "Dockerfile must pin otel/opentelemetry-collector-contrib:<version>@sha256:<digest>"
+        )
+    base_ref, tag_and_digest = found.group(1), found.group(2)
+    return ["--build-context", f"{base_ref}=docker-image://{mirror}:{tag_and_digest}"]
+
+
 def build_image() -> str:
     """Build the image this checkout produces, once per test process."""
     global _image_built
     if not _image_built:
-        docker("build", "-t", IMAGE, str(PACKAGE_DIR), check=True, timeout=600)
+        docker("build", *upstream_build_context_args(), "-t", IMAGE, str(PACKAGE_DIR), check=True, timeout=600)
         _image_built = True
     return IMAGE
 
