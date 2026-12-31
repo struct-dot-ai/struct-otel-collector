@@ -3,13 +3,13 @@
 import base64
 import fnmatch
 import hashlib
-import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -19,6 +19,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
+
+try:
+    import harness
+except ImportError:  # running via `python3 -m unittest tests/test_release.py` without pythonpath=tests
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import harness
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = ROOT
@@ -37,17 +43,7 @@ GIT_IDENTITY = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 
-
-def load_script(name):
-    """One of the package's scripts, as a module. They are the release's rules, so the tests read the real ones."""
-    spec = importlib.util.spec_from_file_location(
-        "struct_otel_collector_" + name.replace("-", "_").removesuffix(".py"), PACKAGE_DIR / "scripts" / name
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
+load_script = harness.load_script
 package = load_script("release.py")
 installer = load_script("build-installer.py")
 
@@ -176,9 +172,6 @@ class PackageVersionTests(unittest.TestCase):
         )
         self.assertEqual(cli.stdout.strip(), ref)
 
-        import sys
-        sys.path.insert(0, str(PACKAGE_DIR / "tests"))
-        import harness
         with patch.dict(os.environ, {"STRUCT_TEST_UPSTREAM_IMAGE": ""}, clear=False):
             self.assertEqual(harness.upstream_build_context_args(self.package), [])
         mirror = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"

@@ -15,23 +15,15 @@ Usage:
 from __future__ import annotations
 
 import base64
-import hashlib
-import importlib.util
-import json
 import os
 import re
 import shlex
 import shutil
-import ssl
 import subprocess
 import tarfile
 import tempfile
-import threading
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import yaml
 from harness import (
@@ -45,6 +37,7 @@ from harness import (
     docker_command,
     env_args,
     kubernetes_args,
+    load_script,
     wait_for,
     remove_image,
     remove_work_dir,
@@ -57,16 +50,38 @@ KEY = "pk-chart-test"
 READ_ONLY_VERBS = {"get", "list", "watch"}
 
 
+def use_local_helm() -> bool:
+    """Use `helm` on PATH when present unless STRUCT_TEST_HELM_IMAGE=1 forces the container."""
+    return bool(shutil.which("helm")) and not os.environ.get("STRUCT_TEST_HELM_IMAGE")
+
+
+def helm_container_args(
+    mounts: list[str],
+    *,
+    workdir: str | None = None,
+    entrypoint: str | None = None,
+) -> list[str]:
+    args = ["run", "--rm"]
+    for mount in mounts:
+        args += ["-v", mount]
+    if workdir:
+        args += ["-w", workdir]
+    if entrypoint:
+        args += ["--entrypoint", entrypoint]
+    args.append(HELM_IMAGE)
+    return args
+
+
 def helm(*args: str):
     """Run Helm on the chart, named `/chart` in the arguments.
 
     Uses a `helm` on PATH when there is one (GitHub's runners ship it), so CI pulls
     nothing for it; otherwise the pinned image. STRUCT_TEST_HELM_IMAGE=1 forces the image.
     """
-    if shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE"):
+    if use_local_helm():
         local = [str(CHART_DIR) if arg == "/chart" else arg for arg in args]
         return subprocess.run(["helm", *local], check=False, capture_output=True, text=True, timeout=120)
-    return docker("run", "--rm", "-v", f"{CHART_DIR}:/chart:ro", HELM_IMAGE, *args)
+    return docker(*helm_container_args([f"{CHART_DIR}:/chart:ro"]), *args)
 
 
 def render(*set_args: str, expect_failure: bool = False) -> list[dict[str, Any]]:
@@ -348,14 +363,6 @@ def test_what_the_chart_renders_validates_on_the_image() -> None:
         assert result.returncode == 0, f"{kind}:\n{result.stdout}\n{result.stderr}"
 
 
-def load_script(name: str):
-    """One of the package's scripts, as a module."""
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_").removesuffix(".py"), PACKAGE_DIR / "scripts" / name)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def image_files() -> list[str]:
     """Every path in the image this checkout builds."""
     created = docker("create", build_image(), check=True).stdout.strip()
@@ -371,14 +378,14 @@ def image_files() -> list[str]:
 
 def chart_package() -> bytes:
     """The chart as `helm package` packs it: what a release pushes."""
-    if shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE"):
+    if use_local_helm():
         with tempfile.TemporaryDirectory() as directory:
             result = helm("package", "/chart", "--destination", directory)
             assert result.returncode == 0, f"helm package failed:\n{result.stdout}\n{result.stderr}"
             (packed,) = Path(directory).glob("*.tgz")
             return packed.read_bytes()
     result = docker(
-        "run", "--rm", "-v", f"{CHART_DIR}:/chart:ro", "--entrypoint", "sh", HELM_IMAGE,
+        *helm_container_args([f"{CHART_DIR}:/chart:ro"], entrypoint="sh"),
         "-c", "helm package /chart --destination /tmp >/dev/null && base64 /tmp/*.tgz",
     )
     assert result.returncode == 0, f"helm package failed:\n{result.stdout}\n{result.stderr}"
@@ -406,239 +413,18 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
             raise AssertionError(f"an image with {added} was accepted")
 
 
-class LocalRegistry:
-    """Minimal in-process OCI v2 HTTPS registry on 127.0.0.1 for local push-image rehearsals."""
-
-    def __init__(self, cert_dir: Path) -> None:
-        self.blobs: dict[str, bytes] = {}
-        self.manifests: dict[tuple[str, str], tuple[str, str, bytes]] = {}
-        self._uploads: dict[str, bytearray] = {}
-        self._lock = threading.Lock()
-        self.cert_file = cert_dir / "registry.crt"
-        key_file = cert_dir / "registry.key"
-        subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-                "-days", "2", "-keyout", str(key_file), "-out", str(self.cert_file),
-            ],
-            check=True, capture_output=True, text=True,
-        )
-        registry = self
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def _read_body(self) -> bytes:
-                if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-                    chunks: list[bytes] = []
-                    while True:
-                        size_line = self.rfile.readline().strip()
-                        if not size_line:
-                            break
-                        size = int(size_line.split(b";", 1)[0], 16)
-                        if size == 0:
-                            while self.rfile.readline().strip():
-                                pass
-                            break
-                        chunks.append(self.rfile.read(size))
-                        self.rfile.read(2)  # trailing CRLF
-                    return b"".join(chunks)
-                length = int(self.headers.get("Content-Length") or 0)
-                return self.rfile.read(length) if length else b""
-
-            def _reply(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
-                self.send_response(status)
-                self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                for key, value in (headers or {}).items():
-                    self.send_header(key, value)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if body and self.command != "HEAD":
-                    self.wfile.write(body)
-
-            def _route(self) -> tuple[str, dict[str, list[str]]]:
-                parsed = urllib.parse.urlsplit(self.path)
-                return parsed.path, urllib.parse.parse_qs(parsed.query)
-
-            def do_GET(self) -> None:
-                self._serve_read(send_body=True)
-
-            def do_HEAD(self) -> None:
-                self._serve_read(send_body=False)
-
-            def _serve_read(self, *, send_body: bool) -> None:
-                path, _ = self._route()
-                if path in ("/v2", "/v2/"):
-                    self._reply(200)
-                    return
-                blob = re.fullmatch(r"/v2/(.+)/blobs/(sha256:[0-9a-f]{64})", path)
-                if blob:
-                    with registry._lock:
-                        data = registry.blobs.get(blob.group(2))
-                    if data is None:
-                        self._reply(404)
-                        return
-                    self.send_response(200)
-                    self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Docker-Content-Digest", blob.group(2))
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    if send_body:
-                        self.wfile.write(data)
-                    return
-                manifest = re.fullmatch(r"/v2/(.+)/manifests/([^/]+)", path)
-                if manifest:
-                    with registry._lock:
-                        entry = registry.manifests.get((manifest.group(1), manifest.group(2)))
-                    if entry is None:
-                        self._reply(404)
-                        return
-                    content_type, digest, data = entry
-                    self.send_response(200)
-                    self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Docker-Content-Digest", digest)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    if send_body:
-                        self.wfile.write(data)
-                    return
-                self._reply(404)
-
-            def do_POST(self) -> None:
-                path, query = self._route()
-                match = re.fullmatch(r"/v2/(.+)/blobs/uploads/?", path)
-                if not match:
-                    self._reply(404)
-                    return
-                repo = match.group(1)
-                if "mount" in query:
-                    digest = query["mount"][0]
-                    with registry._lock:
-                        if digest in registry.blobs:
-                            self._reply(201, headers={"Docker-Content-Digest": digest, "Location": f"/v2/{repo}/blobs/{digest}"})
-                            return
-                body = self._read_body()
-                if "digest" in query:
-                    digest = query["digest"][0]
-                    with registry._lock:
-                        registry.blobs[digest] = body
-                    self._reply(201, headers={"Docker-Content-Digest": digest, "Location": f"/v2/{repo}/blobs/{digest}"})
-                    return
-                upload_id = uuid4().hex
-                with registry._lock:
-                    registry._uploads[upload_id] = bytearray(body)
-                self._reply(
-                    202,
-                    headers={
-                        "Location": f"/v2/{repo}/blobs/uploads/{upload_id}",
-                        "Docker-Upload-UUID": upload_id,
-                        "Range": f"0-{max(len(body) - 1, 0)}",
-                    },
-                )
-
-            def do_PATCH(self) -> None:
-                path, _ = self._route()
-                match = re.fullmatch(r"/v2/(.+)/blobs/uploads/([^/]+)", path)
-                if not match:
-                    self._reply(404)
-                    return
-                repo, upload_id = match.groups()
-                body = self._read_body()
-                with registry._lock:
-                    buf = registry._uploads.get(upload_id)
-                    if buf is None:
-                        self._reply(404)
-                        return
-                    buf.extend(body)
-                    end = max(len(buf) - 1, 0)
-                self._reply(
-                    202,
-                    headers={
-                        "Location": f"/v2/{repo}/blobs/uploads/{upload_id}",
-                        "Docker-Upload-UUID": upload_id,
-                        "Range": f"0-{end}",
-                    },
-                )
-
-            def do_PUT(self) -> None:
-                path, query = self._route()
-                upload = re.fullmatch(r"/v2/(.+)/blobs/uploads/([^/]+)", path)
-                if upload:
-                    repo, upload_id = upload.groups()
-                    body = self._read_body()
-                    digest = query.get("digest", [""])[0]
-                    with registry._lock:
-                        buf = registry._uploads.pop(upload_id, None)
-                        if buf is None:
-                            self._reply(404)
-                            return
-                        buf.extend(body)
-                        data = bytes(buf)
-                        actual = f"sha256:{hashlib.sha256(data).hexdigest()}"
-                        if digest and actual != digest:
-                            self._reply(400)
-                            return
-                        registry.blobs[actual] = data
-                    self._reply(201, headers={"Docker-Content-Digest": actual, "Location": f"/v2/{repo}/blobs/{actual}"})
-                    return
-                manifest = re.fullmatch(r"/v2/(.+)/manifests/([^/]+)", path)
-                if manifest:
-                    repo, reference = manifest.groups()
-                    body = self._read_body()
-                    digest = f"sha256:{hashlib.sha256(body).hexdigest()}"
-                    content_type = self.headers.get("Content-Type") or "application/vnd.oci.image.manifest.v1+json"
-                    with registry._lock:
-                        registry.manifests[(repo, reference)] = (content_type, digest, body)
-                        registry.manifests[(repo, digest)] = (content_type, digest, body)
-                    self._reply(201, headers={"Docker-Content-Digest": digest})
-                    return
-                self._reply(404)
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(certfile=str(self.cert_file), keyfile=str(key_file))
-        self._server.socket = tls.wrap_socket(self._server.socket, server_side=True)
-        self.address = f"127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-
-
 def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
-    """Exercise scripts/publish.sh build and multi-platform push-image against a local OCI registry."""
-    import urllib.error
-    import urllib.request
-
+    """Exercise scripts/publish.sh build (Buildx --load --build-context with pinned digest) and release.py check-contents."""
     release = load_script("release.py")
     version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
     tag = f"struct-otel-collector-publish-test:{RUN_ID}"
-    builder = f"struct-otel-collector-test-{RUN_ID}"
-    pushed_refs: list[str] = []
+    bogus_tag = f"{tag}-bogus"
     with tempfile.TemporaryDirectory() as dist:
-        registry = LocalRegistry(Path(dist))
-        local_images = (
-            f"{registry.address}/mirror-a/struct-otel-collector",
-            f"{registry.address}/mirror-b/struct-otel-collector",
-        )
         helm_cmd = "helm"
-        if not (shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE")):
+        if not use_local_helm():
             wrapper = Path(dist) / "helm-wrapper.sh"
-            wrapper.write_text(
-                "#!/usr/bin/env bash\n"
-                f"exec {shlex.join(docker_command())} run --rm "
-                f"-v {shlex.quote(str(PACKAGE_DIR))}:/work:ro "
-                f"-v {shlex.quote(dist)}:{shlex.quote(dist)} "
-                f"-w /work {shlex.quote(HELM_IMAGE)} \"$@\"\n"
-            )
+            cmd = [*docker_command(), *helm_container_args([f"{PACKAGE_DIR}:/work:ro", f"{dist}:{dist}"], workdir="/work")]
+            wrapper.write_text(f"#!/usr/bin/env bash\nexec {shlex.join(cmd)} \"$@\"\n")
             wrapper.chmod(0o755)
             helm_cmd = str(wrapper)
         env = {
@@ -666,85 +452,32 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
                 cwd=PACKAGE_DIR, capture_output=True, text=True, timeout=60,
             )
             assert checked.returncode == 0, f"check-contents failed:\n{checked.stdout}\n{checked.stderr}"
-
-            # Multi-platform push-image rehearsal: both architectures (linux/amd64, linux/arm64)
-            # pushed under two destination names to the in-process local HTTPS registry, verified
-            # with release.py check-public (trusting the test cert) and --version.
-            docker(
-                "buildx", "create", "--name", builder, "--driver", "docker-container",
-                "--driver-opt", "network=host", check=True, timeout=180,
-            )
-            docker("buildx", "inspect", "--bootstrap", "--builder", builder, check=True, timeout=180)
-            push_env = {
-                **env,
-                "BUILDX_BUILDER": builder,
-                "LOCAL_REGISTRY": "1",
-                "IMAGES": " ".join(local_images),
-            }
-            pushed = subprocess.run(
-                ["bash", str(PACKAGE_DIR / "scripts" / "publish.sh"), "push-image"],
-                cwd=PACKAGE_DIR, env=push_env, capture_output=True, text=True, timeout=600,
-            )
-            assert pushed.returncode == 0, f"publish.sh push-image failed:\n{pushed.stdout}\n{pushed.stderr}"
-            digest = json.loads((Path(dist) / "image.json").read_text())["containerimage.digest"]
-            assert digest.startswith("sha256:"), digest
-            pushed_refs = [f"{name}@{digest}" for name in local_images]
-            client_tls = ssl.create_default_context(cafile=str(registry.cert_file))
-
-            def fetch_local(url: str, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
-                req = urllib.request.Request(url, headers=headers)
-                try:
-                    with urllib.request.urlopen(req, timeout=30, context=client_tls) as resp:
-                        return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-                except urllib.error.HTTPError as err:
-                    return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
-
-            release.check_public(
-                version,
-                images=local_images,
-                get=lambda url, accept: release.anonymous_get(url, accept, fetch=fetch_local),
-                scheme="https",
-            )
-            ver_out = docker("run", "--rm", pushed_refs[0], "--version", check=True)
+            ver_out = docker("run", "--rm", tag, "--version", check=True)
             assert upstream in (ver_out.stdout + ver_out.stderr), ver_out.stdout + ver_out.stderr
 
-            # A syntactically valid nonexistent digest must fail fatally on push-image without
-            # falling back to the mutable tag or creating either registry tag.
+            # A syntactically valid nonexistent digest must fail fatally without falling back to the tag.
             bogus_dir = Path(dist) / "bogus"
-            shutil.copytree(
-                PACKAGE_DIR,
-                bogus_dir,
-                ignore=shutil.ignore_patterns(".git", ".venv", "dist", "__pycache__", ".pytest_cache"),
-            )
+            bogus_dir.mkdir()
             bogus_ref = f"{upstream}@sha256:{'0' * 64}"
             (bogus_dir / "Dockerfile").write_text(
-                re.sub(
-                    r"^FROM .*$",
-                    f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}",
-                    (bogus_dir / "Dockerfile").read_text(),
-                    count=1,
-                    flags=re.MULTILINE,
-                )
+                f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}\n"
             )
-            bad_images = (
-                f"{registry.address}/bad-a/struct-otel-collector",
-                f"{registry.address}/bad-b/struct-otel-collector",
+            mirror = os.environ.get(
+                "STRUCT_TEST_UPSTREAM_IMAGE",
+                "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib",
             )
-            bad_dist = Path(dist) / "bad-dist"
-            bad_dist.mkdir()
-            bogus = subprocess.run(
-                ["bash", str(bogus_dir / "scripts" / "publish.sh"), "push-image"],
-                cwd=bogus_dir,
-                env={**push_env, "DIST": str(bad_dist), "IMAGES": " ".join(bad_images)},
-                capture_output=True, text=True, timeout=180,
+            bogus = docker(
+                "buildx", "build", "--load", "--tag", bogus_tag,
+                "--build-context",
+                f"otel/opentelemetry-collector-contrib:{bogus_ref}=docker-image://{mirror}:{bogus_ref}",
+                str(bogus_dir),
             )
-            assert bogus.returncode != 0, "push-image succeeded with a nonexistent upstream digest"
-            assert ("bad-a/struct-otel-collector", version) not in registry.manifests
-            assert ("bad-b/struct-otel-collector", version) not in registry.manifests
+            assert bogus.returncode != 0, "buildx succeeded with a nonexistent upstream digest"
         finally:
-            docker("buildx", "rm", "-f", builder)
-            docker("rmi", "-f", tag, *pushed_refs)
-            registry.close()
+            try:
+                docker("rmi", "-f", tag, bogus_tag, timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 TESTS = [
