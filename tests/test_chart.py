@@ -15,13 +15,15 @@ Usage:
 from __future__ import annotations
 
 import base64
-import importlib.util
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from harness import (
     docker_command,
     env_args,
     kubernetes_args,
+    load_script,
     wait_for,
     remove_image,
     remove_work_dir,
@@ -45,8 +48,31 @@ from harness import (
 )
 
 HELM_IMAGE = "alpine/helm:3.16.4"
+DEFAULT_UPSTREAM_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"
 KEY = "pk-chart-test"
 READ_ONLY_VERBS = {"get", "list", "watch"}
+
+
+def use_local_helm() -> bool:
+    """Use `helm` on PATH when present unless STRUCT_TEST_HELM_IMAGE=1 forces the container."""
+    return bool(shutil.which("helm")) and not os.environ.get("STRUCT_TEST_HELM_IMAGE")
+
+
+def helm_container_args(
+    mounts: list[str],
+    *,
+    workdir: str | None = None,
+    entrypoint: str | None = None,
+) -> list[str]:
+    args = ["run", "--rm"]
+    for mount in mounts:
+        args += ["-v", mount]
+    if workdir:
+        args += ["-w", workdir]
+    if entrypoint:
+        args += ["--entrypoint", entrypoint]
+    args.append(HELM_IMAGE)
+    return args
 
 
 def helm(*args: str):
@@ -55,10 +81,10 @@ def helm(*args: str):
     Uses a `helm` on PATH when there is one (GitHub's runners ship it), so CI pulls
     nothing for it; otherwise the pinned image. STRUCT_TEST_HELM_IMAGE=1 forces the image.
     """
-    if shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE"):
+    if use_local_helm():
         local = [str(CHART_DIR) if arg == "/chart" else arg for arg in args]
         return subprocess.run(["helm", *local], check=False, capture_output=True, text=True, timeout=120)
-    return docker("run", "--rm", "-v", f"{CHART_DIR}:/chart:ro", HELM_IMAGE, *args)
+    return docker(*helm_container_args([f"{CHART_DIR}:/chart:ro"]), *args)
 
 
 def render(*set_args: str, expect_failure: bool = False) -> list[dict[str, Any]]:
@@ -340,14 +366,6 @@ def test_what_the_chart_renders_validates_on_the_image() -> None:
         assert result.returncode == 0, f"{kind}:\n{result.stdout}\n{result.stderr}"
 
 
-def load_script(name: str):
-    """One of the package's scripts, as a module."""
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_").removesuffix(".py"), PACKAGE_DIR / "scripts" / name)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def image_files() -> list[str]:
     """Every path in the image this checkout builds."""
     created = docker("create", build_image(), check=True).stdout.strip()
@@ -363,14 +381,14 @@ def image_files() -> list[str]:
 
 def chart_package() -> bytes:
     """The chart as `helm package` packs it: what a release pushes."""
-    if shutil.which("helm") and not os.environ.get("STRUCT_TEST_HELM_IMAGE"):
+    if use_local_helm():
         with tempfile.TemporaryDirectory() as directory:
             result = helm("package", "/chart", "--destination", directory)
             assert result.returncode == 0, f"helm package failed:\n{result.stdout}\n{result.stderr}"
             (packed,) = Path(directory).glob("*.tgz")
             return packed.read_bytes()
     result = docker(
-        "run", "--rm", "-v", f"{CHART_DIR}:/chart:ro", "--entrypoint", "sh", HELM_IMAGE,
+        *helm_container_args([f"{CHART_DIR}:/chart:ro"], entrypoint="sh"),
         "-c", "helm package /chart --destination /tmp >/dev/null && base64 /tmp/*.tgz",
     )
     assert result.returncode == 0, f"helm package failed:\n{result.stdout}\n{result.stderr}"
@@ -398,6 +416,141 @@ def test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer() -
             raise AssertionError(f"an image with {added} was accepted")
 
 
+def write_wrapper(bin_dir: Path, name: str, argv: list[str]) -> str:
+    """Create a simple PATH-resolved wrapper preserving exact argv boundaries (including spaces)."""
+    wrapper = bin_dir / name
+    wrapper.write_text(f"#!/usr/bin/env bash\nexec {shlex.join(argv)} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return name
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _wait_group_exit(proc: subprocess.Popen, pgid: int, wait_s: float) -> bool:
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    proc.poll()
+    return not _group_alive(pgid)
+
+
+def run_in_process_group(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float, term_grace: float = 5.0
+) -> subprocess.CompletedProcess:
+    """Run `cmd` in its own session and terminate the entire process group before returning on timeout."""
+    with subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    ) as proc:
+        pgid = proc.pid
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            for sig, wait_s in ((signal.SIGTERM, term_grace), (signal.SIGKILL, 5.0)):
+                try:
+                    os.killpg(pgid, sig)
+                except ProcessLookupError:
+                    break
+                if _wait_group_exit(proc, pgid, wait_s):
+                    break
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() -> None:
+    """Exercise scripts/publish.sh build (Buildx --load --build-context with pinned digest) and release.py check-contents."""
+    release = load_script("release.py")
+    version, upstream = release.check_package(release.read_package(PACKAGE_DIR))
+    tag = f"struct-otel-collector-publish-test:{RUN_ID}"
+    bogus_tag = f"{tag}-bogus"
+    mirror = os.environ.get("STRUCT_TEST_UPSTREAM_IMAGE", "").strip() or DEFAULT_UPSTREAM_IMAGE
+    with tempfile.TemporaryDirectory() as dist:
+        bin_dir = Path(dist) / "bin"
+        bin_dir.mkdir()
+        container_id_file = Path(dist) / "containers.txt"
+        docker_cmd = write_wrapper(bin_dir, "docker-wrapper", docker_command())
+        helm_argv = (
+            ["helm"]
+            if use_local_helm()
+            else [*docker_command(), *helm_container_args([f"{PACKAGE_DIR}:/work:ro", f"{dist}:{dist}"], workdir="/work")]
+        )
+        helm_cmd = write_wrapper(bin_dir, "helm-wrapper", helm_argv)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "VERSION": version,
+            "UPSTREAM": upstream,
+            "UPSTREAM_IMAGE": mirror,
+            "DIST": dist,
+            "LOCAL_TAG": tag,
+            "CONTAINER_ID_FILE": str(container_id_file),
+            "DOCKER": docker_cmd,
+            "HELM": helm_cmd,
+        }
+        try:
+            built = run_in_process_group(
+                ["bash", str(PACKAGE_DIR / "scripts" / "publish.sh"), "build"],
+                cwd=PACKAGE_DIR, env=env, timeout=600,
+            )
+            assert built.returncode == 0, f"publish.sh build failed:\n{built.stdout}\n{built.stderr}"
+            checked = subprocess.run(
+                [
+                    "python3", str(PACKAGE_DIR / "scripts" / "release.py"), "check-contents",
+                    "--image-files", str(Path(dist) / "image-files.txt"),
+                    "--chart", str(Path(dist) / f"struct-otel-collector-{version}.tgz"),
+                    "--installer", str(Path(dist) / "struct-otel-collector-install.sh"),
+                ],
+                cwd=PACKAGE_DIR, capture_output=True, text=True, timeout=60,
+            )
+            assert checked.returncode == 0, f"check-contents failed:\n{checked.stdout}\n{checked.stderr}"
+            ver_out = docker("run", "--rm", tag, "--version", check=True)
+            assert upstream in (ver_out.stdout + ver_out.stderr), ver_out.stdout + ver_out.stderr
+
+            # A syntactically valid nonexistent digest must fail fatally without falling back to the tag.
+            bogus_dir = Path(dist) / "bogus"
+            bogus_dir.mkdir()
+            bogus_digest = "0" * 64
+            bogus_ref = f"{upstream}@sha256:{bogus_digest}"
+            (bogus_dir / "Dockerfile").write_text(
+                f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}\n"
+            )
+            bogus = docker(
+                "buildx", "build", "--load", "--tag", bogus_tag,
+                "--build-context",
+                f"otel/opentelemetry-collector-contrib:{bogus_ref}=docker-image://{mirror}:{bogus_ref}",
+                str(bogus_dir),
+            )
+            assert bogus.returncode != 0, "buildx succeeded with a nonexistent upstream digest"
+            diag = (bogus.stdout + bogus.stderr).lower()
+            assert any(token in diag for token in (bogus_digest, "not found", "manifest unknown")), diag
+            assert docker("image", "inspect", bogus_tag).returncode != 0, "bogus_tag was unexpectedly created"
+        finally:
+            if container_id_file.exists():
+                ids = [line.strip() for line in container_id_file.read_text().splitlines() if line.strip()]
+                if ids:
+                    try:
+                        docker("rm", "-f", *ids, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        pass
+            try:
+                docker("rmi", "-f", tag, bogus_tag, timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 TESTS = [
     test_chart_lints,
     test_default_render_has_a_collector_per_node_and_one_for_the_cluster,
@@ -411,6 +564,7 @@ TESTS = [
     test_default_presets_exist_in_the_image,
     test_what_the_chart_renders_validates_on_the_image,
     test_nothing_internal_is_in_the_image_the_chart_package_or_the_installer,
+    test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check,
 ]
 
 

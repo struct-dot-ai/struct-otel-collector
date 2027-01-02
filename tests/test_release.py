@@ -3,13 +3,13 @@
 import base64
 import fnmatch
 import hashlib
-import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -19,6 +19,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
+
+try:
+    import harness
+except ImportError:  # running via `python3 -m unittest tests/test_release.py` without pythonpath=tests
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import harness
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = ROOT
@@ -37,17 +43,7 @@ GIT_IDENTITY = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 
-
-def load_script(name):
-    """One of the package's scripts, as a module. They are the release's rules, so the tests read the real ones."""
-    spec = importlib.util.spec_from_file_location(
-        "struct_otel_collector_" + name.replace("-", "_").removesuffix(".py"), PACKAGE_DIR / "scripts" / name
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
+load_script = harness.load_script
 package = load_script("release.py")
 installer = load_script("build-installer.py")
 
@@ -152,6 +148,10 @@ class PackageVersionTests(unittest.TestCase):
             (chart, r"^version: .*$", "version: 00.166.0-1"),
             (chart, r"^name: .*$", "name: another-chart"),
             ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0"),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0"),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.167.0@sha256:" + "0" * 64),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:" + "A" * 64),
+            ("Dockerfile", r"^FROM .*$", "FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:notadigest"),
             ("install/install.sh", r'^UPSTREAM_VERSION=".*"$', 'UPSTREAM_VERSION="0.167.0"'),
             ("chart/struct-otel-collector/values.yaml", r"^  repository: .*$", "  repository: struct-otel-collector"),
         ):
@@ -162,6 +162,135 @@ class PackageVersionTests(unittest.TestCase):
         # The next revision moves version and appVersion together.
         set_chart_version(self.package, "0.166.0-12")
         self.assertEqual(package.check_package(package.read_package(self.package)), ("0.166.0-12", "0.166.0"))
+
+    def test_upstream_ref_reader_and_publish_script_guards(self):
+        ref = package.upstream_ref(PACKAGE_DIR)
+        self.assertRegex(ref, r"^\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$")
+        cli = subprocess.run(
+            ["python3", str(PACKAGE_DIR / "scripts" / "release.py"), "upstream-ref"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(cli.stdout.strip(), ref)
+
+        with patch.dict(os.environ, {"STRUCT_TEST_UPSTREAM_IMAGE": ""}, clear=False):
+            self.assertEqual(harness.upstream_build_context_args(self.package), [])
+        mirror = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib"
+        with patch.dict(os.environ, {"STRUCT_TEST_UPSTREAM_IMAGE": mirror}, clear=False):
+            self.assertEqual(
+                harness.upstream_build_context_args(self.package),
+                ["--build-context", f"otel/opentelemetry-collector-contrib:{ref}=docker-image://{mirror}:{ref}"],
+            )
+
+        # publish.sh derives UPSTREAM_REF unconditionally from Dockerfile and fails before running docker.
+        for label, extra_env, dockerfile_line in (
+            ("mismatched UPSTREAM", {"UPSTREAM": "0.167.0"}, None),
+            ("missing digest pin", {}, "FROM otel/opentelemetry-collector-contrib:0.166.0\n"),
+            ("uppercase digest", {}, f"FROM otel/opentelemetry-collector-contrib:0.166.0@sha256:{'A' * 64}\n"),
+            ("env override ignored when mismatched", {"UPSTREAM": "0.167.0", "UPSTREAM_REF": f"0.167.0@sha256:{'0' * 64}"}, None),
+        ):
+            with self.subTest(case=label):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                copy_dir = Path(temp.name) / "pkg"
+                copy_package(copy_dir)
+                if dockerfile_line is not None:
+                    (copy_dir / "Dockerfile").write_text(dockerfile_line)
+                env = {
+                    **os.environ,
+                    "VERSION": "0.166.0-1",
+                    "UPSTREAM": "0.166.0",
+                    "DOCKER": "false",
+                    "HELM": "false",
+                    "DIST": str(Path(temp.name) / "dist"),
+                    **extra_env,
+                }
+                result = subprocess.run(
+                    ["bash", str(copy_dir / "scripts" / "publish.sh"), "build"],
+                    cwd=copy_dir, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((Path(temp.name) / "dist").exists())
+
+    def test_rehearsal_helpers_preserve_spaces_and_cancel_process_group_on_timeout(self):
+        import test_chart
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="dir with spaces ") as tmp:
+            bin_dir = Path(tmp) / "bin dir"
+            bin_dir.mkdir()
+            name = test_chart.write_wrapper(
+                bin_dir, "echo-wrapper", ["python3", "-c", "import sys; print('|'.join(sys.argv[1:]))", "arg with spaces"]
+            )
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            ok = test_chart.run_in_process_group([name, "second arg"], cwd=Path(tmp), env=env, timeout=5.0)
+            self.assertEqual((ok.returncode, ok.stdout.strip()), (0, "arg with spaces|second arg"))
+
+            # Readiness-synchronized child ignoring SIGTERM: even when the bash parent exits
+            # immediately on SIGTERM (or waits), run_in_process_group escalates to SIGKILL on the
+            # process group so no descendant survives to write its marker past its deadline.
+            child_code = (
+                "import os, pathlib, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "pathlib.Path(os.environ['READY']).write_text(str(os.getpid())); "
+                "time.sleep(0.6); "
+                "pathlib.Path(os.environ['MARKER']).write_text('escaped')"
+            )
+            for label, shell_cmd in (
+                ("parent waits", 'python3 -c "$CHILD_CODE" & wait'),
+                ("parent exits on SIGTERM", 'trap "exit 0" TERM; python3 -c "$CHILD_CODE" & wait'),
+            ):
+                with self.subTest(case=label):
+                    ready = Path(tmp) / f"ready-{label.replace(' ', '_')}"
+                    marker = Path(tmp) / f"marker-{label.replace(' ', '_')}"
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        test_chart.run_in_process_group(
+                            ["bash", "-c", shell_cmd],
+                            cwd=Path(tmp),
+                            env={**env, "READY": str(ready), "MARKER": str(marker), "CHILD_CODE": child_code},
+                            timeout=0.35,
+                            term_grace=0.2,
+                        )
+                    self.assertTrue(ready.exists(), "child did not reach readiness before timeout")
+                    child_pid = int(ready.read_text().strip())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child_pid, 0)
+                    time.sleep(0.75)
+                    self.assertFalse(marker.exists(), "SIGTERM-ignoring descendant survived process-group kill")
+
+            # publish.sh build removes its created container via EXIT trap when docker export fails
+            # and records the container ID in CONTAINER_ID_FILE.
+            log = Path(tmp) / "docker.log"
+            cid_file = Path(tmp) / "containers.txt"
+            fake_docker = bin_dir / "fake-docker"
+            fake_docker.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+                'case "${1:-}" in\n'
+                '  buildx|run|rm) exit 0 ;;\n'
+                '  create) echo "cid-test-123" ; exit 0 ;;\n'
+                '  export) exit 1 ;;\n'
+                'esac\n'
+            )
+            fake_docker.chmod(0o755)
+            copy_dir = Path(tmp) / "pkg"
+            copy_package(copy_dir)
+            pub_env = {
+                **env,
+                "VERSION": "0.166.0-1",
+                "UPSTREAM": "0.166.0",
+                "DIST": str(Path(tmp) / "dist"),
+                "DOCKER": "fake-docker",
+                "HELM": "true",
+                "DOCKER_LOG": str(log),
+                "CONTAINER_ID_FILE": str(cid_file),
+            }
+            failed = subprocess.run(
+                ["bash", str(copy_dir / "scripts" / "publish.sh"), "build"],
+                cwd=copy_dir, env=pub_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(cid_file.read_text().strip(), "cid-test-123")
+            self.assertIn("rm -f cid-test-123", log.read_text())
 
     def test_the_reader_handles_quotes_comments_and_nested_keys_like_yaml(self):
         text = (
@@ -659,6 +788,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(script.count("gh release create"), 1)
         self.assertIn('gh release create "v$VERSION" --repo "$REPOSITORY" --verify-tag --latest', script)
         self.assertEqual(subprocess.run(["bash", "-n", str(PUBLISH_SCRIPT)], capture_output=True).returncode, 0)
+
+    def test_every_workflow_pins_actions_and_hardens_jobs(self):
+        sha_ref = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+        workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(workflows)
+        for path in workflows:
+            wf = load_workflow(path)
+            with self.subTest(workflow=path.name):
+                self.assertIn("permissions", wf)
+                for job_name, job in wf["jobs"].items():
+                    self.assertIn("timeout-minutes", job, f"{path.name}:{job_name} missing timeout-minutes")
+                    for step in job.get("steps", []):
+                        uses = step.get("uses")
+                        if not uses or uses.startswith("./"):
+                            continue
+                        self.assertRegex(uses, sha_ref, f"{path.name}:{job_name} unpinned action {uses!r}")
+                        if uses.startswith("actions/checkout@"):
+                            self.assertEqual(
+                                (step.get("with") or {}).get("persist-credentials"),
+                                "false",
+                                f"{path.name}:{job_name} checkout must set persist-credentials: false",
+                            )
 
 
 if __name__ == "__main__":

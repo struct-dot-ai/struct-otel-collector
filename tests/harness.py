@@ -11,6 +11,7 @@ STRUCT_TEST_DOCKER to choose the command yourself (for example "podman").
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shlex
@@ -135,11 +136,30 @@ def docker(*args: str, check: bool = False, timeout: float | None = 300, input: 
 _image_built = False
 
 
+def load_script(name: str):
+    """Load one of the package's scripts under `scripts/` as a Python module."""
+    module_name = "struct_otel_collector_" + name.replace("-", "_").removesuffix(".py")
+    spec = importlib.util.spec_from_file_location(module_name, PACKAGE_DIR / "scripts" / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def upstream_build_context_args(package_dir: Path = PACKAGE_DIR) -> list[str]:
+    """Point the Dockerfile's pinned FROM reference at a mirror (e.g. GHCR) when configured."""
+    mirror = os.environ.get("STRUCT_TEST_UPSTREAM_IMAGE", "").strip()
+    if not mirror:
+        return []
+    release = load_script("release.py")
+    tag_and_digest = release.upstream_ref(package_dir)
+    return ["--build-context", f"otel/opentelemetry-collector-contrib:{tag_and_digest}=docker-image://{mirror}:{tag_and_digest}"]
+
+
 def build_image() -> str:
     """Build the image this checkout produces, once per test process."""
     global _image_built
     if not _image_built:
-        docker("build", "-t", IMAGE, str(PACKAGE_DIR), check=True, timeout=600)
+        docker("build", *upstream_build_context_args(), "-t", IMAGE, str(PACKAGE_DIR), check=True, timeout=600)
         _image_built = True
     return IMAGE
 

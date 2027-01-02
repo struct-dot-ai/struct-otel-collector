@@ -273,7 +273,8 @@ Struct receives what the Agent keeps after sampling, the same as Datadog.
 
 ## Development
 
-The tests need Python 3.10 or later, [uv](https://docs.astral.sh/uv/) and Docker.
+The tests need Python 3.10 or later, [uv](https://docs.astral.sh/uv/), and Docker
+with the Buildx plugin (`docker buildx version`).
 
 ```bash
 uv run python tests/test_install.py      # the installer, no Docker

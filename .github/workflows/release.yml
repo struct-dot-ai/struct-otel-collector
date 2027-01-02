@@ -35,11 +35,11 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       upstream: ${{ steps.plan.outputs.upstream }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Check the tag and its commit on main; refuse a version that is published or older
@@ -55,22 +55,24 @@ jobs:
     env:
       UPSTREAM: ${{ needs.plan.outputs.upstream }}
       UPSTREAM_IMAGE: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+      STRUCT_TEST_UPSTREAM_IMAGE: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - name: Run release rule tests
         run: uv run --group dev python -m pytest -q tests/test_release.py
       - name: Run install script tests
         run: uv run python tests/test_install.py
-      - name: Pull the upstream image under the name the Dockerfile uses
+      - name: Pull the upstream image from GHCR
         run: |
-          docker pull "$UPSTREAM_IMAGE:$UPSTREAM"
-          docker tag "$UPSTREAM_IMAGE:$UPSTREAM" "otel/opentelemetry-collector-contrib:$UPSTREAM"
+          upstream=$(python3 scripts/release.py upstream-ref)
+          [[ "$upstream" == "$UPSTREAM"@sha256:* ]]
+          docker pull "$UPSTREAM_IMAGE:$upstream"
       - name: Run config tests
         run: uv run python tests/test_configs.py
       - name: Run chart tests
@@ -90,13 +92,13 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       UPSTREAM: ${{ needs.plan.outputs.upstream }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build the image, the chart package and the installer
         run: bash scripts/publish.sh build
       - name: Check that nothing internal is in any of them

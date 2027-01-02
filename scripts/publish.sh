@@ -29,14 +29,19 @@ PAGES_REMOTE="${PAGES_REMOTE:-https://github.com/$REPOSITORY.git}"
 # The upstream image's own copy on GHCR: the same digest as the Docker Hub name
 # the Dockerfile uses, so nothing here pulls from Docker Hub.
 UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib}"
+UPSTREAM_REF="$(python3 scripts/release.py upstream-ref)"
+[[ "$UPSTREAM_REF" == "$UPSTREAM"@sha256:* ]] || {
+  echo "::error::Dockerfile FROM ($UPSTREAM_REF) does not match UPSTREAM ($UPSTREAM)" >&2
+  exit 1
+}
 DIST="${DIST:-dist}"
 INSTALLER="struct-otel-collector-install.sh"
-LOCAL_TAG="struct-otel-collector:release-check"
+LOCAL_TAG="${LOCAL_TAG:-struct-otel-collector:release-check}"
 read -r -a DOCKER <<< "${DOCKER:-docker}"
 read -r -a HELM <<< "${HELM:-helm}"
 
 build_args=(
-  --build-context "otel/opentelemetry-collector-contrib:$UPSTREAM=docker-image://$UPSTREAM_IMAGE:$UPSTREAM"
+  --build-context "otel/opentelemetry-collector-contrib:$UPSTREAM_REF=docker-image://$UPSTREAM_IMAGE:$UPSTREAM_REF"
   --label "org.opencontainers.image.source=https://github.com/$REPOSITORY"
   --label "org.opencontainers.image.version=$VERSION"
   --label "org.opencontainers.image.licenses=Apache-2.0"
@@ -53,9 +58,17 @@ case "${1:-}" in
     mkdir -p "$DIST"
     "${DOCKER[@]}" buildx build --load --tag "$LOCAL_TAG" "${build_args[@]}" .
     validate "$LOCAL_TAG"
+    container=""
+    cleanup_container() {
+      [[ -z "${container:-}" ]] || "${DOCKER[@]}" rm -f "$container" > /dev/null 2>&1 || true
+    }
+    trap cleanup_container EXIT
     container="$("${DOCKER[@]}" create "$LOCAL_TAG")"
+    [[ -z "${CONTAINER_ID_FILE:-}" ]] || printf '%s\n' "$container" >> "$CONTAINER_ID_FILE"
     "${DOCKER[@]}" export "$container" | tar -t > "$DIST/image-files.txt"
     "${DOCKER[@]}" rm "$container" > /dev/null
+    container=""
+    trap - EXIT
     "${HELM[@]}" package chart/struct-otel-collector --destination "$DIST"
     python3 scripts/build-installer.py --output "$DIST/$INSTALLER"
     (cd "$DIST" && sha256sum "$INSTALLER" > "$INSTALLER.sha256")
