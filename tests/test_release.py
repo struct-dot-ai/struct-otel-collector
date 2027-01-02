@@ -222,21 +222,75 @@ class PackageVersionTests(unittest.TestCase):
                 bin_dir, "echo-wrapper", ["python3", "-c", "import sys; print('|'.join(sys.argv[1:]))", "arg with spaces"]
             )
             env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-            res = subprocess.run([name, "second arg"], env=env, capture_output=True, text=True, check=True)
-            self.assertEqual(res.stdout.strip(), "arg with spaces|second arg")
+            ok = test_chart.run_in_process_group([name, "second arg"], cwd=Path(tmp), env=env, timeout=5.0)
+            self.assertEqual((ok.returncode, ok.stdout.strip()), (0, "arg with spaces|second arg"))
 
-            marker = Path(tmp) / "escaped"
-            # Spawn a bash parent that launches a child writing a marker after 2s; timeout at 0.3s must kill both.
-            child_code = "import os, pathlib, time; time.sleep(2); pathlib.Path(os.environ['MARKER']).write_text('x')"
-            with self.assertRaises(subprocess.TimeoutExpired):
-                test_chart.run_in_process_group(
-                    ["bash", "-c", 'python3 -c "$CHILD_CODE" & wait'],
-                    cwd=Path(tmp),
-                    env={**env, "MARKER": str(marker), "CHILD_CODE": child_code},
-                    timeout=0.3,
-                )
-            time.sleep(0.5)
-            self.assertFalse(marker.exists(), "child process survived process-group timeout cancellation")
+            # Readiness-synchronized child ignoring SIGTERM: even when the bash parent exits
+            # immediately on SIGTERM (or waits), run_in_process_group escalates to SIGKILL on the
+            # process group so no descendant survives to write its marker past its deadline.
+            child_code = (
+                "import os, pathlib, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "pathlib.Path(os.environ['READY']).write_text(str(os.getpid())); "
+                "time.sleep(0.6); "
+                "pathlib.Path(os.environ['MARKER']).write_text('escaped')"
+            )
+            for label, shell_cmd in (
+                ("parent waits", 'python3 -c "$CHILD_CODE" & wait'),
+                ("parent exits on SIGTERM", 'trap "exit 0" TERM; python3 -c "$CHILD_CODE" & wait'),
+            ):
+                with self.subTest(case=label):
+                    ready = Path(tmp) / f"ready-{label.replace(' ', '_')}"
+                    marker = Path(tmp) / f"marker-{label.replace(' ', '_')}"
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        test_chart.run_in_process_group(
+                            ["bash", "-c", shell_cmd],
+                            cwd=Path(tmp),
+                            env={**env, "READY": str(ready), "MARKER": str(marker), "CHILD_CODE": child_code},
+                            timeout=0.35,
+                            term_grace=0.2,
+                        )
+                    self.assertTrue(ready.exists(), "child did not reach readiness before timeout")
+                    child_pid = int(ready.read_text().strip())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child_pid, 0)
+                    time.sleep(0.75)
+                    self.assertFalse(marker.exists(), "SIGTERM-ignoring descendant survived process-group kill")
+
+            # publish.sh build removes its created container via EXIT trap when docker export fails
+            # and records the container ID in CONTAINER_ID_FILE.
+            log = Path(tmp) / "docker.log"
+            cid_file = Path(tmp) / "containers.txt"
+            fake_docker = bin_dir / "fake-docker"
+            fake_docker.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+                'case "${1:-}" in\n'
+                '  buildx|run|rm) exit 0 ;;\n'
+                '  create) echo "cid-test-123" ; exit 0 ;;\n'
+                '  export) exit 1 ;;\n'
+                'esac\n'
+            )
+            fake_docker.chmod(0o755)
+            copy_dir = Path(tmp) / "pkg"
+            copy_package(copy_dir)
+            pub_env = {
+                **env,
+                "VERSION": "0.166.0-1",
+                "UPSTREAM": "0.166.0",
+                "DIST": str(Path(tmp) / "dist"),
+                "DOCKER": "fake-docker",
+                "HELM": "true",
+                "DOCKER_LOG": str(log),
+                "CONTAINER_ID_FILE": str(cid_file),
+            }
+            failed = subprocess.run(
+                ["bash", str(copy_dir / "scripts" / "publish.sh"), "build"],
+                cwd=copy_dir, env=pub_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(cid_file.read_text().strip(), "cid-test-123")
+            self.assertIn("rm -f cid-test-123", log.read_text())
 
     def test_the_reader_handles_quotes_comments_and_nested_keys_like_yaml(self):
         text = (

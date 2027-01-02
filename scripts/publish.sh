@@ -58,9 +58,17 @@ case "${1:-}" in
     mkdir -p "$DIST"
     "${DOCKER[@]}" buildx build --load --tag "$LOCAL_TAG" "${build_args[@]}" .
     validate "$LOCAL_TAG"
+    container=""
+    cleanup_container() {
+      [[ -z "${container:-}" ]] || "${DOCKER[@]}" rm -f "$container" > /dev/null 2>&1 || true
+    }
+    trap cleanup_container EXIT
     container="$("${DOCKER[@]}" create "$LOCAL_TAG")"
+    [[ -z "${CONTAINER_ID_FILE:-}" ]] || printf '%s\n' "$container" >> "$CONTAINER_ID_FILE"
     "${DOCKER[@]}" export "$container" | tar -t > "$DIST/image-files.txt"
     "${DOCKER[@]}" rm "$container" > /dev/null
+    container=""
+    trap - EXIT
     "${HELM[@]}" package chart/struct-otel-collector --destination "$DIST"
     python3 scripts/build-installer.py --output "$DIST/$INSTALLER"
     (cd "$DIST" && sha256sum "$INSTALLER" > "$INSTALLER.sha256")

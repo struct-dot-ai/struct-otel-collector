@@ -23,6 +23,7 @@ import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -423,29 +424,48 @@ def write_wrapper(bin_dir: Path, name: str, argv: list[str]) -> str:
     return name
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _wait_group_exit(proc: subprocess.Popen, pgid: int, wait_s: float) -> bool:
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    proc.poll()
+    return not _group_alive(pgid)
+
+
 def run_in_process_group(
-    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float, term_grace: float = 5.0
 ) -> subprocess.CompletedProcess:
     """Run `cmd` in its own session and terminate the entire process group before returning on timeout."""
     with subprocess.Popen(
         cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         start_new_session=True,
     ) as proc:
+        pgid = proc.pid
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+            for sig, wait_s in ((signal.SIGTERM, term_grace), (signal.SIGKILL, 5.0)):
                 try:
-                    os.killpg(proc.pid, sig)
+                    os.killpg(pgid, sig)
                 except ProcessLookupError:
                     break
-                try:
-                    proc.wait(timeout=wait_s)
+                if _wait_group_exit(proc, pgid, wait_s):
                     break
-                except subprocess.TimeoutExpired:
-                    continue
-            else:
-                proc.wait()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
@@ -460,6 +480,7 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
     with tempfile.TemporaryDirectory() as dist:
         bin_dir = Path(dist) / "bin"
         bin_dir.mkdir()
+        container_id_file = Path(dist) / "containers.txt"
         docker_cmd = write_wrapper(bin_dir, "docker-wrapper", docker_command())
         helm_argv = (
             ["helm"]
@@ -475,6 +496,7 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             "UPSTREAM_IMAGE": mirror,
             "DIST": dist,
             "LOCAL_TAG": tag,
+            "CONTAINER_ID_FILE": str(container_id_file),
             "DOCKER": docker_cmd,
             "HELM": helm_cmd,
         }
@@ -500,7 +522,8 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
             # A syntactically valid nonexistent digest must fail fatally without falling back to the tag.
             bogus_dir = Path(dist) / "bogus"
             bogus_dir.mkdir()
-            bogus_ref = f"{upstream}@sha256:{'0' * 64}"
+            bogus_digest = "0" * 64
+            bogus_ref = f"{upstream}@sha256:{bogus_digest}"
             (bogus_dir / "Dockerfile").write_text(
                 f"FROM otel/opentelemetry-collector-contrib:{bogus_ref}\n"
             )
@@ -511,7 +534,17 @@ def test_publish_build_rehearsal_uses_pinned_digest_and_passes_contents_check() 
                 str(bogus_dir),
             )
             assert bogus.returncode != 0, "buildx succeeded with a nonexistent upstream digest"
+            diag = (bogus.stdout + bogus.stderr).lower()
+            assert any(token in diag for token in (bogus_digest, "not found", "manifest unknown")), diag
+            assert docker("image", "inspect", bogus_tag).returncode != 0, "bogus_tag was unexpectedly created"
         finally:
+            if container_id_file.exists():
+                ids = [line.strip() for line in container_id_file.read_text().splitlines() if line.strip()]
+                if ids:
+                    try:
+                        docker("rm", "-f", *ids, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        pass
             try:
                 docker("rmi", "-f", tag, bogus_tag, timeout=60)
             except subprocess.TimeoutExpired:
